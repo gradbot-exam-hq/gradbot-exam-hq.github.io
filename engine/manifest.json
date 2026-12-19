@@ -1,0 +1,93 @@
+{
+  "format": 1,
+  "versions": {
+    "engine": "0.1.0",
+    "pyodide": "314.0.8",
+    "clang": "22.0.0-git20695-13"
+  },
+  "files": {
+    "checker.js": {
+      "sha256": "c6593eef9301c24343602bd72f404d512d55f015ffbaf7ecffa39753964581fa",
+      "size": 2113785
+    },
+    "runner.js": {
+      "sha256": "ea0a466d77abd27e096b667e784ad8451fbf57f2683a37645ceedc255547c234",
+      "size": 1607922
+    }
+  },
+  "assets": {
+    "pyodide/pyodide.asm.wasm": {
+      "sha256": "e14d49ceca9b4a0e274ea918f3a898de2d3880b6e5573a6cfe1a2267ecc70329",
+      "size": 9597892,
+      "gzipSize": 3593128,
+      "parts": [
+        "assets/pyodide/pyodide.asm.wasm.gz-0"
+      ]
+    },
+    "pyodide/python_stdlib.zip": {
+      "sha256": "2bd3394a145bfbbe5bbc9d9d6ab9136abbb986c6fef6c142b3a2962227aa5c28",
+      "size": 2545550,
+      "gzipSize": 2503691,
+      "parts": [
+        "assets/pyodide/python_stdlib.zip.gz-0"
+      ]
+    },
+    "pyodide/pyodide-lock.json": {
+      "sha256": "5dc2fc119108bc148c7457dc86e7675b5c87e1cafd420b9c34c1eaef7b36c010",
+      "size": 119077,
+      "gzipSize": 25492,
+      "parts": [
+        "assets/pyodide/pyodide-lock.json.gz-0"
+      ]
+    },
+    "clang/llvm.core.wasm": {
+      "sha256": "543493113384141ee3a5a0007ed1064b9bce7e2db9636d0286c601d7d2c6af60",
+      "size": 74467624,
+      "gzipSize": 22646446,
+      "parts": [
+        "assets/clang/llvm.core.wasm.gz-0",
+        "assets/clang/llvm.core.wasm.gz-1"
+      ]
+    },
+    "clang/llvm.core2.wasm": {
+      "sha256": "960c326eb9b5db7aedbc169540421587a2d3f3ff987e93d6ad5b4da43430ffd4",
+      "size": 37626,
+      "gzipSize": 13932,
+      "parts": [
+        "assets/clang/llvm.core2.wasm.gz-0"
+      ]
+    },
+    "clang/llvm.core3.wasm": {
+      "sha256": "63680c043192abac4700bbda6a78e4c19b139fa086b1e872d1c6915d37a428a8",
+      "size": 5458,
+      "gzipSize": 1599,
+      "parts": [
+        "assets/clang/llvm.core3.wasm.gz-0"
+      ]
+    },
+    "clang/llvm.core4.wasm": {
+      "sha256": "f544dc9cc46f88a0f22d1b839a4fb0853dce2d6e231d880bd19754c59a5a234d",
+      "size": 787,
+      "gzipSize": 478,
+      "parts": [
+        "assets/clang/llvm.core4.wasm.gz-0"
+      ]
+    },
+    "clang/llvm-resources.tar": {
+      "sha256": "3687836b08a7412da059c8ca041610a62fd74ec7b7e04f789f95a7f7ac2a4915",
+      "size": 29634560,
+      "gzipSize": 4264344,
+      "parts": [
+        "assets/clang/llvm-resources.tar.gz-0"
+      ]
+    },
+    "clang/common.pch": {
+      "sha256": "a4beba513e21214ad0061ae53e54db0ca2a44256a40af67e10421b3aed511a68",
+      "size": 15324996,
+      "gzipSize": 9680562,
+      "parts": [
+        "assets/clang/common.pch.gz-0"
+      ]
+    }
+  }
+}
