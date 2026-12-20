@@ -44776,1232 +44776,1232 @@ function postProgress(p2) {
 }
 
 // virtual-py:virtual:checker-py
-var CHECKER_PY_FILES = { "gradbot/__init__.py": '"""\nGradBot \u2014 A CLI grading tool for coding-cohort students, mainly DSA and competitive programming.\n\nThis package provides the core grading engine and a public API\nfor check suite authors to write problem checks.\n"""\n\n__version__ = "1.0.0"\n\n# \u2500\u2500 Public API re-exports for check suite authors \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n# These are used inside checks.py files:\n#   import gradbot\n#   @gradbot.check(...)\n#   def test_basic():\n#       result = gradbot.run(input="...")\n#       gradbot.expect_output(result.stdout, "expected")\n\nfrom gradbot.api import (\n    CheckFailure,\n    RunResult,\n    expect_exit,\n    expect_output,\n    expect_sequence,\n    file_exists,\n    run,\n)\nfrom gradbot.loader import check\n\n__all__ = [\n    "__version__",\n    "check",\n    "run",\n    "expect_output",\n    "expect_exit",\n    "expect_sequence",\n    "file_exists",\n    "CheckFailure",\n    "RunResult",\n]\n', "gradbot/api.py": '"""\nPublic API for GradBot check suite authors.\n\nThis module provides the functions that check authors use inside ``checks.py``\nto run student programs and validate their output. Example::\n\n    import gradbot\n\n    @gradbot.check("Basic case works", points=1)\n    def test_basic():\n        result = gradbot.run(input="4\\\\n2 7 11 15\\\\n9\\\\n")\n        gradbot.expect_output(result.stdout.strip(), "0 1")\n\nStudent programs run through ``subprocess.run``. Input is provided all at once\nvia stdin pipe, which is sufficient for DSA problems.\n"""\n\nfrom __future__ import annotations\n\nimport os\nimport re\nimport subprocess\nimport threading\nimport uuid\nfrom dataclasses import dataclass\nfrom pathlib import Path\nfrom typing import Literal\n\nfrom gradbot.sandbox import IMAGES, container_argv, kill\n\n\nclass CheckFailure(Exception):\n    """\n    Raised inside a check to signal failure.\n\n    The ``hint`` is shown to the student. In submit mode, this is the ONLY\n    information they get \u2014 no diffs, no expected output.\n    """\n\n    def __init__(self, message: str, hint: str | None = None, default_hint: str | None = None):\n        super().__init__(message)\n        self.hint = hint                    # written by the check author for this failure\n        self.default_hint = default_hint    # generic; used only if the check has no hint either\n        self.expected: str | None = None\n        self.actual: str | None = None\n\n\nclass OutputMismatch(CheckFailure):\n    """Raised when expected output doesn\'t match actual output."""\n\n    def __init__(\n        self,\n        expected: str,\n        actual: str,\n        hint: str | None = None,\n        mode: str = "exact",\n    ):\n        super().__init__(\n            f"Expected {_truncate(expected)}, got {_truncate(actual)}",\n            hint=hint,\n            default_hint="Your output doesn\'t match what was expected. Check the format!",\n        )\n        self.expected = expected\n        self.actual = actual\n\n\n@dataclass(frozen=True)\nclass RunResult:\n    """Result of running a student\'s program."""\n\n    stdout: str\n    stderr: str\n    exit_code: int\n    timed_out: bool\n\n\n# \u2500\u2500 Thread-local state for the current check context \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n# Set by runner.py before each check executes\n_context = threading.local()\n\n\ndef _get_context():\n    """Get the current check execution context."""\n    return {\n        "solution_dir": getattr(_context, "solution_dir", None),\n        "run_command": getattr(_context, "run_command", None),\n        "work_dir": getattr(_context, "work_dir", None),\n        "sandbox": getattr(_context, "sandbox", None),\n        "default_timeout": getattr(_context, "default_timeout", None),\n        "image": getattr(_context, "image", None),\n    }\n\n\ndef timed_out_after() -> float | None:\n    """The time limit, in seconds, of a run in the current check that was stopped, else None."""\n    return getattr(_context, "timed_out_after", None)\n\n\ndef set_context(\n    solution_dir: Path,\n    run_command: list[str],\n    work_dir: Path,\n    sandbox: str | None = None,\n    default_timeout: float | None = None,\n    image: str | None = None,\n) -> None:\n    """Set the context for the current check. Called by runner.py."""\n    _context.solution_dir = solution_dir\n    _context.run_command = run_command\n    _context.work_dir = work_dir\n    _context.sandbox = sandbox\n    _context.default_timeout = default_timeout\n    _context.image = image\n    _context.timed_out_after = None\n\n\ndef clear_context() -> None:\n    """Clear the current check context."""\n    _context.solution_dir = None\n    _context.run_command = None\n    _context.work_dir = None\n    _context.sandbox = None\n    _context.default_timeout = None\n    _context.image = None\n    _context.timed_out_after = None\n\n\n# \u2500\u2500 Public API functions \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\n\nDEFAULT_TIMEOUT = 5.0\n\n\ndef run(input: str = "", timeout: float | None = None, args: list[str] | None = None) -> RunResult:\n    """\n    Run the student\'s program with the given stdin input.\n\n    Args:\n        input: String to feed to stdin (newlines separate lines)\n        timeout: Maximum seconds to wait before killing the process. When\n            omitted: ``--timeout`` if given, else suite.yaml ``time_limit``,\n            else 5 seconds.\n        args: Additional command-line arguments to pass to the program\n\n    Returns:\n        RunResult with stdout, stderr, exit_code, and timed_out flag\n\n    Raises:\n        CheckFailure: if there\'s no program to run (context not set)\n    """\n    ctx = _get_context()\n    cmd = ctx["run_command"]\n    work_dir = ctx["work_dir"]\n\n    if not cmd:\n        raise CheckFailure(\n            "No program to run \u2014 check that your code compiled successfully.",\n            hint="Make sure your solution file is in the right place!",\n        )\n\n    if timeout is None:\n        timeout = ctx["default_timeout"] or DEFAULT_TIMEOUT\n\n    full_cmd = list(cmd)\n    if args:\n        full_cmd.extend(args)\n    container = None\n    if ctx["sandbox"] == "docker":\n        container = f"gradbot-{uuid.uuid4().hex[:12]}"\n        full_cmd = container_argv(\n            Path(work_dir), full_cmd, image=ctx["image"] or IMAGES["python"], name=container,\n        )\n\n    try:\n        result = subprocess.run(\n            full_cmd,\n            input=input,\n            capture_output=True,\n            # Decode as UTF-8 whatever the locale is, and never raise on\n            # bytes that aren\'t UTF-8: a garbled answer is a wrong answer,\n            # not a grader crash.\n            encoding="utf-8",\n            errors="replace",\n            timeout=timeout,\n            cwd=str(work_dir),\n            env=_child_env(),\n        )\n        return RunResult(\n            stdout=result.stdout,\n            stderr=result.stderr,\n            exit_code=result.returncode,\n            timed_out=False,\n        )\n    except subprocess.TimeoutExpired as e:\n        if container:\n            # Killing the docker client leaves the container running.\n            kill(container)\n        # The runner tells the student about the time limit if the check fails.\n        _context.timed_out_after = timeout\n        return RunResult(\n            stdout=_as_text(e.stdout),\n            stderr=_as_text(e.stderr),\n            exit_code=-1,\n            timed_out=True,\n        )\n    except OSError as e:\n        raise CheckFailure(\n            f"Couldn\'t run the program: {e}",\n            hint="Something went wrong trying to run your code. Ask your teacher for help!",\n        ) from e\n\n\ndef expect_output(\n    actual: str,\n    expected: str,\n    mode: Literal["exact", "contains", "regex"] = "exact",\n    hint: str | None = None,\n) -> None:\n    """\n    Assert that the actual output matches the expected output.\n\n    Args:\n        actual: The actual output from the student\'s program\n        expected: The expected output\n        mode: Matching mode:\n            - "exact": strings must match exactly (after stripping)\n            - "contains": expected must appear somewhere in actual\n            - "regex": expected is treated as a regex pattern\n        hint: Optional student-facing hint on failure\n\n    Raises:\n        OutputMismatch: if the output doesn\'t match\n    """\n    if mode == "exact":\n        if actual.strip() == expected.strip():\n            return\n    elif mode == "contains":\n        if expected in actual:\n            return\n    elif mode == "regex":\n        if re.search(expected, actual):\n            return\n    else:\n        raise ValueError(f"Unknown match mode: {mode}")\n\n    raise OutputMismatch(expected, actual, hint=hint, mode=mode)\n\n\ndef expect_exit(result: RunResult, code: int = 0, hint: str | None = None) -> None:\n    """\n    Assert that the program exited with the given exit code.\n\n    Args:\n        result: RunResult from a previous ``run()`` call\n        code: Expected exit code (default: 0)\n        hint: Optional hint on failure\n\n    Raises:\n        CheckFailure: if exit code doesn\'t match or program timed out\n    """\n    if result.timed_out:\n        raise CheckFailure(\n            f"Program timed out (expected exit code {code})",\n            hint=hint,\n            default_hint="Your program took too long! Make sure it exits cleanly.",\n        )\n\n    if result.exit_code != code:\n        raise CheckFailure(\n            f"Expected exit code {code}, got {result.exit_code}",\n            hint=hint,\n            default_hint=(\n                f"Your program exited with code {result.exit_code} instead of {code}.\\n"\n                "An exit code of 0 means success. Check for errors in your code!"\n            ),\n        )\n\n\ndef file_exists(filename: str, hint: str | None = None) -> None:\n    """\n    Assert that a file exists in the solution directory.\n\n    Args:\n        filename: Name of the file to check for\n        hint: Optional hint on failure\n\n    Raises:\n        CheckFailure: if the file doesn\'t exist\n    """\n    ctx = _get_context()\n    work_dir = ctx["work_dir"]\n\n    if work_dir is None:\n        raise CheckFailure("Internal error: no working directory set.")\n\n    filepath = Path(work_dir) / filename\n    if not filepath.exists():\n        raise CheckFailure(\n            f"File \'{filename}\' not found",\n            hint=hint,\n            default_hint=f"Make sure you have a file called \'{filename}\' in your solution folder.",\n        )\n\n\ndef expect_sequence(\n    actual: str,\n    expected: list,\n    hint: str | None = None,\n) -> None:\n    """\n    Assert that the output matches an expected sequence of values.\n\n    Parses the actual output as space/newline-separated tokens and\n    compares them to the expected list.\n\n    Args:\n        actual: Output string from the student\'s program\n        expected: Expected list of values\n        hint: Optional hint on failure\n\n    Raises:\n        OutputMismatch: if the sequences don\'t match\n    """\n    # Parse actual output into tokens\n    actual_tokens = actual.strip().split()\n    expected_tokens = [str(v) for v in expected]\n\n    if actual_tokens == expected_tokens:\n        return\n\n    mismatch = OutputMismatch(" ".join(expected_tokens), " ".join(actual_tokens), hint=hint)\n    mismatch.default_hint = "Your output sequence doesn\'t match. Check the order and values!"\n    raise mismatch\n\n\n# \u2500\u2500 Internal helpers \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\n\n# Variable names containing any of these never reach the student program.\n# Faculty run `grade dev` on untrusted code with GRADBOT_APP_TOKEN exported.\n_SECRET_NAME_PARTS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY", "PRIVATE_KEY")\n\n\ndef _child_env() -> dict[str, str]:\n    """Environment for the student program: no secrets, UTF-8 stdio, no bytecode files."""\n    env = {\n        name: value\n        for name, value in os.environ.items()\n        if not any(part in name.upper() for part in _SECRET_NAME_PARTS)\n    }\n    env["PYTHONIOENCODING"] = "utf-8"\n    env["PYTHONDONTWRITEBYTECODE"] = "1"\n    return env\n\n\ndef _as_text(data: str | bytes | None) -> str:\n    """Partial output from a timed-out process may arrive as bytes or str."""\n    if data is None:\n        return ""\n    if isinstance(data, bytes):\n        return data.decode("utf-8", errors="replace")\n    return data\n\n\ndef _truncate(s: str, max_len: int = 80) -> str:\n    """Truncate a string for display in error messages."""\n    s = repr(s)\n    if len(s) > max_len:\n        return s[: max_len - 3] + "..."\n    return s\n', "gradbot/compiler.py": `"""
-Language detection and compilation for GradBot.
-
-Supports Python, C, C++, and Java. Compilation errors are translated
-into short student-facing messages \u2014 raw compiler output is only shown with \`\`--verbose\`\`.
-"""
-
-from __future__ import annotations
-
-import ast
-import os
-import re
-import subprocess
-import sys
-import traceback
-from dataclasses import dataclass, field
-from pathlib import Path
-
-from gradbot.errors import UserError
-from gradbot.sandbox import JAVA_RELEASE
-
-
-@dataclass(slots=True)
-class CompileResult:
-    """Result of compiling a student's solution."""
-
-    success: bool
-    language: str
-    binary_path: str | None = None        # path to the compiled binary / main script
-    error_output: str = ""                 # raw compiler error output
-    friendly_error: str = ""               # student-facing error message
-    source_files: list[str] = field(default_factory=list)
-
-
-# \u2500\u2500 File extension \u2192 language mapping \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
-_EXTENSION_MAP: dict[str, str] = {
-    ".py": "python",
-    ".c": "c",
-    ".cpp": "cpp",
-    ".cc": "cpp",
-    ".cxx": "cpp",
-    ".java": "java",
-}
-
-# Priority order when multiple languages are found
-_LANGUAGE_PRIORITY = ["python", "c", "cpp", "java"]
-
-
-def detect_language(solution_dir: Path) -> str | None:
-    """
-    Detect the programming language from files in the solution directory.
-
-    Scans for source files and returns the most likely language.
-    If multiple languages are found, follows priority order.
-
-    Args:
-        solution_dir: Path to the directory containing the student's code
-
-    Returns:
-        Language string ("python", "c", "cpp", "java") or None
-    """
-    found_languages: set[str] = set()
-
-    for file in solution_dir.iterdir():
-        if file.is_file():
-            ext = file.suffix.lower()
-            if ext in _EXTENSION_MAP:
-                found_languages.add(_EXTENSION_MAP[ext])
-
-    if not found_languages:
-        return None
-
-    # Return highest priority language found
-    for lang in _LANGUAGE_PRIORITY:
-        if lang in found_languages:
-            return lang
-
-    return None
-
-
-def _find_source_files(solution_dir: Path, language: str) -> list[Path]:
-    """Find all source files for a given language in the solution directory."""
-    ext_map = {
-        "python": [".py"],
-        "c": [".c"],
-        "cpp": [".cpp", ".cc", ".cxx"],
-        "java": [".java"],
-    }
-    extensions = ext_map.get(language, [])
-    files: list[Path] = []
-    for ext in extensions:
-        files.extend(solution_dir.glob(f"*{ext}"))
-    return sorted(files)
-
-
-def _extract_friendly_error(raw_error: str, language: str) -> str:
-    """
-    Extract a student-facing error message from raw compiler output.
-
-    Tries to find the first error and its line number, then wraps it
-    in a short message.
-    """
-    if not raw_error.strip():
-        return "Something went wrong during compilation, but there's no error message."
-
-    lines = raw_error.strip().splitlines()
-
-    # Try to extract first error with line number
-    line_num = None
-    error_msg = None
-
-    if language in ("c", "cpp"):
-        # GCC/Clang format: file.c:12:5: error: ...
-        for line in lines:
-            match = re.match(r".*?:(\\d+):\\d*:?\\s*error:\\s*(.+)", line)
-            if match:
-                line_num = match.group(1)
-                error_msg = match.group(2).strip()
-                break
-    elif language == "java":
-        # javac format: file.java:12: error: ...
-        for line in lines:
-            match = re.match(r".*?:(\\d+):\\s*error:\\s*(.+)", line)
-            if match:
-                line_num = match.group(1)
-                error_msg = match.group(2).strip()
-                break
-    elif language == "python":
-        # Python syntax error: SyntaxError on line N
-        for line in lines:
-            match = re.search(r"line\\s+(\\d+)", line, re.IGNORECASE)
-            if match:
-                line_num = match.group(1)
-                # The actual error is typically the last line
-                error_msg = lines[-1].strip() if lines else None
-                break
-
-    if line_num and error_msg:
-        return (
-            f"Hmm, your code has an error on line {line_num}.\\n"
-            f"The compiler says: {error_msg}\\n"
-            f"Check that line and try again!"
-        )
-    elif line_num:
-        return (
-            f"Hmm, your code has an error on line {line_num}.\\n"
-            f"Check that line and try again!"
-        )
-    else:
-        # Fallback \u2014 just show a summary
-        first_line = lines[0] if lines else "Unknown error"
-        return (
-            f"Your code couldn't compile.\\n"
-            f"Here's a clue: {first_line}\\n"
-            f"Double-check your code for typos or missing brackets!"
-        )
-
-
-def compile_solution(
-    solution_dir: Path, language: str | None = None, for_docker: bool = False,
-) -> CompileResult:
-    """
-    Compile the student's solution.
-
-    Args:
-        solution_dir: Path to the directory containing the student's code
-        language: Override language detection (if None, auto-detect)
-        for_docker: Build for the sandbox images: link C/C++ statically (Linux
-            only) and compile Java for the image's JRE (\`\`--release\`\`)
-
-    Returns:
-        CompileResult with success status, binary path, and error info
-    """
-    solution_dir = Path(solution_dir).resolve()
-
-    if language is None:
-        language = detect_language(solution_dir)
-        if language is None:
-            return CompileResult(
-                success=False,
-                language="unknown",
-                friendly_error=(
-                    "GradBot couldn't find any code to check!\\n"
-                    "Make sure your solution file is in the current directory.\\n"
-                    "Supported file types: .py, .c, .cpp, .java"
-                ),
-            )
-
-    source_files = _find_source_files(solution_dir, language)
-    if not source_files:
-        return CompileResult(
-            success=False,
-            language=language,
-            friendly_error=(
-                f"GradBot found no {language} source files in this directory.\\n"
-                "Make sure your solution file is here and has the right extension."
-            ),
-        )
-
-    source_names = [f.name for f in source_files]
-
-    # \u2500\u2500 Dispatch to language-specific compilation \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
-    if language == "python":
-        return _compile_python(solution_dir, source_files, source_names)
-    elif language == "c":
-        return _compile_c(solution_dir, source_files, source_names, for_docker)
-    elif language == "cpp":
-        return _compile_cpp(solution_dir, source_files, source_names, for_docker)
-    elif language == "java":
-        return _compile_java(solution_dir, source_files, source_names, for_docker)
-    else:
-        return CompileResult(
-            success=False,
-            language=language,
-            friendly_error=f"GradBot doesn't know how to compile {language} files yet.",
-        )
-
-
-# A folder with several .py files runs the first of these that exists.
-_PYTHON_ENTRY_NAMES = ("solution.py", "main.py")
-
-
-def _python_entry_point(source_files: list[Path]) -> Path | None:
-    """Pick the file to run: solution.py, main.py, the only file, or the only main guard."""
-    by_name = {f.name: f for f in source_files}
-    for name in _PYTHON_ENTRY_NAMES:
-        if name in by_name:
-            return by_name[name]
-    if len(source_files) == 1:
-        return source_files[0]
-    guarded = [f for f in source_files if _has_main_guard(f)]
-    if len(guarded) == 1:
-        return guarded[0]
-    return None
-
-
-def _has_main_guard(path: Path) -> bool:
-    """True if the file has a top-level \`\`if __name__ == "__main__":\`\`.
-
-    Parsed, not searched: a comment or string that mentions __main__ does not count.
-    """
-    try:
-        tree = ast.parse(path.read_bytes())
-    except (SyntaxError, ValueError):
-        return False
-    for node in tree.body:
-        test = node.test if isinstance(node, ast.If) else None
-        if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)):
-            continue
-        sides = (test.left, test.comparators[0])
-        if any(isinstance(n, ast.Name) and n.id == "__name__" for n in sides) and any(
-            isinstance(n, ast.Constant) and n.value == "__main__" for n in sides
-        ):
-            return True
-    return False
-
-
-def _compile_python(
-    solution_dir: Path, source_files: list[Path], source_names: list[str]
-) -> CompileResult:
-    """Syntax-check Python files with the built-in compile(). Writes nothing to disk."""
-    main_file = _python_entry_point(source_files)
-    if main_file is None:
-        return CompileResult(
-            success=False,
-            language="python",
-            friendly_error=(
-                f"GradBot found several Python files ({', '.join(source_names)}) "
-                "and doesn't know which one to run.\\n"
-                "Name the file to run solution.py (or main.py)."
-            ),
-            source_files=source_names,
-        )
-
-    errors = []
-    for src in source_files:
-        try:
-            compile(src.read_bytes(), src.name, "exec", dont_inherit=True)
-        except (SyntaxError, ValueError) as e:
-            # ValueError: null bytes in the source on Python < 3.12.
-            errors.append("".join(traceback.format_exception_only(type(e), e)).rstrip())
-
-    if errors:
-        raw = "\\n".join(errors)
-        return CompileResult(
-            success=False,
-            language="python",
-            error_output=raw,
-            friendly_error=_extract_friendly_error(raw, "python"),
-            source_files=source_names,
-        )
-
-    return CompileResult(
-        success=True,
-        language="python",
-        binary_path=str(main_file),
-        source_files=source_names,
-    )
-
-
-def _compile_c(
-    solution_dir: Path, source_files: list[Path], source_names: list[str], static: bool = False
-) -> CompileResult:
-    """Compile C files using gcc."""
-    output_binary = solution_dir / "solution"
-    if os.name == "nt":
-        output_binary = solution_dir / "solution.exe"
-
-    cmd = [
-        "gcc",
-        *[str(f) for f in source_files],
-        "-o", str(output_binary),
-        "-lm",
-        *(["-static"] if static else []),
-    ]
-
-    try:
-        result = subprocess.run(
-            cmd,
-            cwd=str(solution_dir),
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except FileNotFoundError:
-        return CompileResult(
-            success=False,
-            language="c",
-            friendly_error=(
-                "GradBot couldn't find the C compiler (gcc).\\n"
-                "Ask your teacher to install GCC on this computer."
-            ),
-            source_files=source_names,
-        )
-    except subprocess.TimeoutExpired:
-        return CompileResult(
-            success=False,
-            language="c",
-            friendly_error="Compilation took too long \u2014 that shouldn't happen!",
-            source_files=source_names,
-        )
-
-    if result.returncode != 0:
-        raw = result.stderr
-        return CompileResult(
-            success=False,
-            language="c",
-            error_output=raw,
-            friendly_error=_extract_friendly_error(raw, "c"),
-            source_files=source_names,
-        )
-
-    return CompileResult(
-        success=True,
-        language="c",
-        binary_path=str(output_binary),
-        source_files=source_names,
-    )
-
-
-def _compile_cpp(
-    solution_dir: Path, source_files: list[Path], source_names: list[str], static: bool = False
-) -> CompileResult:
-    """Compile C++ files using g++."""
-    output_binary = solution_dir / "solution"
-    if os.name == "nt":
-        output_binary = solution_dir / "solution.exe"
-
-    cmd = [
-        "g++",
-        *[str(f) for f in source_files],
-        "-o", str(output_binary),
-        "-std=c++17",
-        *(["-static"] if static else []),
-    ]
-
-    try:
-        result = subprocess.run(
-            cmd,
-            cwd=str(solution_dir),
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except FileNotFoundError:
-        return CompileResult(
-            success=False,
-            language="cpp",
-            friendly_error=(
-                "GradBot couldn't find the C++ compiler (g++).\\n"
-                "Ask your teacher to install G++ on this computer."
-            ),
-            source_files=source_names,
-        )
-    except subprocess.TimeoutExpired:
-        return CompileResult(
-            success=False,
-            language="cpp",
-            friendly_error="Compilation took too long \u2014 that shouldn't happen!",
-            source_files=source_names,
-        )
-
-    if result.returncode != 0:
-        raw = result.stderr
-        return CompileResult(
-            success=False,
-            language="cpp",
-            error_output=raw,
-            friendly_error=_extract_friendly_error(raw, "cpp"),
-            source_files=source_names,
-        )
-
-    return CompileResult(
-        success=True,
-        language="cpp",
-        binary_path=str(output_binary),
-        source_files=source_names,
-    )
-
-
-def _compile_java(
-    solution_dir: Path, source_files: list[Path], source_names: list[str], for_docker: bool = False
-) -> CompileResult:
-    """Compile Java files using javac; for Docker, for the image's JRE."""
-    release = ["--release", str(JAVA_RELEASE)] if for_docker else []
-    cmd = ["javac", *release, *[str(f) for f in source_files]]
-
-    try:
-        result = subprocess.run(
-            cmd,
-            cwd=str(solution_dir),
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except FileNotFoundError:
-        return CompileResult(
-            success=False,
-            language="java",
-            friendly_error=(
-                "GradBot couldn't find the Java compiler (javac).\\n"
-                "Ask your teacher to install the JDK on this computer."
-            ),
-            source_files=source_names,
-        )
-    except subprocess.TimeoutExpired:
-        return CompileResult(
-            success=False,
-            language="java",
-            friendly_error="Compilation took too long \u2014 that shouldn't happen!",
-            source_files=source_names,
-        )
-
-    too_old = re.search(r"release version \\d+ not supported", result.stderr)
-    if result.returncode != 0 and for_docker and too_old:
-        # The grader's JDK is too old; the student's code never reached the compiler.
-        raise UserError(
-            f"Grading Java in the Docker sandbox needs JDK {JAVA_RELEASE} or newer on this "
-            f"machine: javac {' '.join(release)} failed with: {result.stderr.splitlines()[0]}"
-        )
-
-    if result.returncode != 0:
-        raw = result.stderr
-        return CompileResult(
-            success=False,
-            language="java",
-            error_output=raw,
-            friendly_error=_extract_friendly_error(raw, "java"),
-            source_files=source_names,
-        )
-
-    # Find the main class \u2014 look for a class with main method
-    main_class = _find_java_main_class(solution_dir, source_files)
-
-    return CompileResult(
-        success=True,
-        language="java",
-        binary_path=main_class,
-        source_files=source_names,
-    )
-
-
-def _find_java_main_class(solution_dir: Path, source_files: list[Path]) -> str | None:
-    """Find the Java class containing the main method."""
-    for src in source_files:
-        content = src.read_text(encoding="utf-8", errors="replace")
-        if re.search(r"public\\s+static\\s+void\\s+main\\s*\\(", content):
-            return src.stem  # Class name = filename without .java
-    # Fallback: use first file
-    if source_files:
-        return source_files[0].stem
-    return None
-
-
-_DISPLAY = {"python": "Python", "c": "C", "cpp": "C++", "java": "Java"}
-
-
-def _join(names: list[str]) -> str:
-    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
-
-
-def restrict_languages(compile_result: CompileResult, allowed: list[str]) -> CompileResult:
-    """Turn a successful build in a language the problem doesn't accept into a failure."""
-    if not compile_result.success or compile_result.language in allowed:
-        return compile_result
-    found = _DISPLAY.get(compile_result.language, compile_result.language)
-    files = ", ".join(compile_result.source_files)
-    return CompileResult(
-        success=False,
-        language=compile_result.language,
-        friendly_error=(
-            f"This problem accepts {_join([_DISPLAY.get(a, a) for a in allowed])}. "
-            f"Your folder has {found} ({files})."
-        ),
-        source_files=compile_result.source_files,
-    )
-
-
-def get_run_command(compile_result: CompileResult) -> list[str]:
-    """
-    Get the command to run the compiled student solution.
-
-    Args:
-        compile_result: The result from compile_solution()
-
-    Returns:
-        Command as a list of strings suitable for subprocess.run()
-    """
-    if not compile_result.success or not compile_result.binary_path:
-        return []
-
-    lang = compile_result.language
-
-    if lang == "python":
-        # The interpreter running GradBot, not whatever \`python\` is on PATH:
-        # pipx installs, Homebrew and stock Ubuntu have no \`python\` at all.
-        return [sys.executable, compile_result.binary_path]
-    elif lang in ("c", "cpp"):
-        return [compile_result.binary_path]
-    elif lang == "java":
-        return ["java", compile_result.binary_path]
-    else:
-        return []
-`, "gradbot/errors.py": '# SPDX-License-Identifier: GPL-3.0-only\n"""Errors whose message is written for the person running the command."""\n\nfrom __future__ import annotations\n\n\nclass UserError(Exception):\n    """The CLI prints the message and exits 1. No traceback, no "bug in GradBot"."""\n', "gradbot/loader.py": `"""
-Dynamic check discovery and loading for GradBot.
-
-Reads \`\`suite.yaml\`\`, imports \`\`checks.py\`\` via importlib, discovers all
-functions decorated with \`\`@gradbot.check\`\`, builds the dependency DAG,
-and returns checks in topological order.
-"""
-
-from __future__ import annotations
-
-import importlib.util
-import sys
-from collections import defaultdict, deque
-from collections.abc import Callable
-from dataclasses import dataclass, field
-from pathlib import Path
-
-import yaml
-
-from gradbot.errors import UserError
-
-# \u2500\u2500 @gradbot.check decorator \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
-
-# Global registry populated during module import
-_registered_checks: list[CheckFunction] = []
-
-
-@dataclass
-class CheckFunction:
-    """A registered check function with its metadata."""
-
-    func: Callable                      # the actual test function
-    name: str                           # human-readable name
-    slug: str                           # machine identifier (function name)
-    depends_on: str | None = None       # slug of the dependency
-    points: int = 1                     # points awarded on pass
-    hint: str | None = None             # default hint on failure
-    order: int = 0                      # declaration order
-
-
-def check(
-    name: str,
-    depends_on: str | None = None,
-    points: int = 1,
-    hint: str | None = None,
-):
-    """
-    Decorator that registers a function as a GradBot check.
-
-    Args:
-        name: Human-readable name shown in results (e.g. "Basic case works")
-        depends_on: Name (slug) of another check that must pass first
-        points: Points awarded when this check passes
-        hint: Default hint to show on failure (can be overridden by CheckFailure.hint)
-
-    Usage::
-
-        @gradbot.check("Basic case works", points=1)
-        def test_basic():
-            result = gradbot.run(input="4\\\\n2 7 11 15\\\\n9\\\\n")
-            gradbot.expect_output(result.stdout.strip(), "0 1")
-
-        @gradbot.check("Handles negatives", depends_on="test_basic", points=1)
-        def test_negatives():
-            ...
-    """
-
-    def decorator(func: Callable) -> Callable:
-        cf = CheckFunction(
-            func=func,
-            name=name,
-            slug=func.__name__,
-            depends_on=depends_on,
-            points=points,
-            hint=hint,
-            order=len(_registered_checks),
-        )
-        _registered_checks.append(cf)
-        # Attach metadata to the function for introspection
-        func._gradbot_check = cf  # type: ignore[attr-defined]
-        return func
-
-    return decorator
-
-
-# \u2500\u2500 Suite config loading \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
-
-
-LANGUAGES = ("python", "c", "cpp", "java")
-LANGUAGE_NAMES = {"python": "Python", "c": "C", "cpp": "C++", "java": "Java"}
-DEFAULT_TIME_LIMIT = 5.0
-
-
-@dataclass
-class SuiteConfig:
-    """Parsed suite.yaml configuration."""
-
-    name: str = "Unnamed Problem"
-    topic: str = "General"
-    languages: list[str] = field(default_factory=lambda: list(LANGUAGES))
-    time_limit: float = DEFAULT_TIME_LIMIT  # default timeout for gradbot.run()
-    total_points: int = 0          # 0: not stated; dev warns if it disagrees with the checks
-    general_hint: str = ""         # shown when a run misses marks
-    raw: dict = field(default_factory=dict)  # the raw yaml dict
-
-
-def load_suite_config(suite_dir: Path) -> SuiteConfig:
-    """
-    Load and parse \`\`suite.yaml\`\` from the given directory.
-
-    Args:
-        suite_dir: Path to the problem suite directory
-
-    Returns:
-        Parsed SuiteConfig
-
-    Raises:
-        LoadError: if suite.yaml is missing, is not valid YAML, or has the wrong shape
-    """
-    yaml_path = Path(suite_dir) / "suite.yaml"
-    if not yaml_path.is_file():
-        raise LoadError(f"Missing suite.yaml in {suite_dir}")
-
-    try:
-        raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
-    except (yaml.YAMLError, UnicodeDecodeError) as e:
-        raise LoadError(f"suite.yaml in {suite_dir} is not valid YAML:\\n  {e}") from e
-    if not isinstance(raw, dict):
-        raise LoadError(f"suite.yaml in {suite_dir} must be a mapping of keys, not a {type(raw).__name__}")
-
-    problem = _section(raw, "problem", suite_dir)
-    scoring = _section(raw, "scoring", suite_dir)
-    hints = _section(raw, "hints", suite_dir)
-
-    languages = problem.get("languages", list(LANGUAGES))
-    if not isinstance(languages, list) or not languages:
-        raise LoadError(f"problem.languages in suite.yaml ({suite_dir}) must be a list, such as [python, c]")
-    unknown = [str(lang) for lang in languages if lang not in LANGUAGES]
-    if unknown:
-        raise LoadError(
-            f"problem.languages in suite.yaml ({suite_dir}) lists {', '.join(unknown)}. "
-            f"GradBot supports {', '.join(LANGUAGES)}."
-        )
-
-    time_limit = problem.get("time_limit", DEFAULT_TIME_LIMIT)
-    if isinstance(time_limit, bool) or not isinstance(time_limit, (int, float)) or time_limit <= 0:
-        raise LoadError(f"problem.time_limit in suite.yaml ({suite_dir}) must be a number of seconds above 0")
-
-    total_points = scoring.get("total_points", 0)
-    if isinstance(total_points, bool) or not isinstance(total_points, int) or total_points < 0:
-        raise LoadError(f"scoring.total_points in suite.yaml ({suite_dir}) must be a whole number >= 0")
-
-    return SuiteConfig(
-        name=str(problem.get("name", "Unnamed Problem")),
-        topic=str(problem.get("topic", "General")),
-        languages=list(languages),
-        time_limit=float(time_limit),
-        total_points=total_points,
-        general_hint=str(hints.get("general") or ""),
-        raw=raw,
-    )
-
-
-def _section(raw: dict, key: str, suite_dir: Path) -> dict:
-    """A top-level suite.yaml section. Missing or empty means defaults."""
-    value = raw.get(key)
-    if value is None:
-        return {}
-    if not isinstance(value, dict):
-        raise LoadError(f"'{key}' in suite.yaml ({suite_dir}) must be a mapping of keys")
-    return value
-
-
-# \u2500\u2500 Check loading and DAG construction \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
-
-
-class LoadError(UserError):
-    """Raised when check loading or DAG construction fails."""
-    pass
-
-
-def load_checks(
-    suite_dir: Path,
-    checks_filename: str = "checks.py",
-) -> tuple[SuiteConfig, list[CheckFunction]]:
-    """
-    Load checks from a problem suite directory.
-
-    1. Reads suite.yaml
-    2. Imports checks_filename (default checks.py) using importlib
-    3. Collects all @gradbot.check-decorated functions
-    4. Builds dependency DAG and validates it
-    5. Returns checks in topological order
-
-    Args:
-        suite_dir: Path to the problem suite directory
-        checks_filename: Check module filename inside suite_dir
-
-    Returns:
-        Tuple of (SuiteConfig, list of CheckFunction in execution order)
-
-    Raises:
-        LoadError: if the checks file can't be imported or the DAG is invalid
-    """
-    suite_dir = Path(suite_dir).resolve()
-
-    # Load config
-    config = load_suite_config(suite_dir)
-
-    checks_path = suite_dir / checks_filename
-    if not checks_path.exists():
-        raise LoadError(f"Missing {checks_filename} in {suite_dir}")
-
-    checks = _import_checks_module(checks_path)
-
-    if not checks:
-        raise LoadError(
-            f"No checks found in {checks_path}.\\n"
-            f"Make sure your {checks_filename} has functions decorated with @gradbot.check()"
-        )
-
-    # Validate and sort
-    ordered = _topological_sort(checks)
-
-    return config, ordered
-
-
-def guard_student_suite(suite_dir: Path) -> None:
-    """Refuse a student-facing suite that still contains hidden checks."""
-    hidden = Path(suite_dir) / "checks_hidden.py"
-    if hidden.is_file():
-        raise LoadError(f"checks_hidden.py must not be shipped in {suite_dir}")
-    return None
-
-
-_PUBLIC_BUNDLE_NAMES = ("suite.yaml", "statement.md", "checks.py")
-
-
-def public_bundle_files(suite_dir: Path) -> list[Path]:
-    """Existing public suite files. Never includes hidden checks or solutions."""
-    suite_dir = Path(suite_dir)
-    return [
-        suite_dir / name
-        for name in _PUBLIC_BUNDLE_NAMES
-        if (suite_dir / name).is_file()
-    ]
-
-
-def _import_checks_module(checks_path: Path) -> list[CheckFunction]:
-    """
-    Import checks.py as a module and extract registered checks.
-
-    Uses importlib to avoid exec() and ensure proper module semantics.
-    """
-    # Clear the global registry before importing
-    _registered_checks.clear()
-
-    # Create a unique module name to avoid conflicts
-    module_name = f"_gradbot_checks_{id(checks_path)}"
-
-    spec = importlib.util.spec_from_file_location(module_name, str(checks_path))
-    if spec is None or spec.loader is None:
-        raise LoadError(f"Could not create module spec for {checks_path}")
-
-    module = importlib.util.module_from_spec(spec)
-
-    # Make sure 'gradbot' is importable within the checks module
-    # (it should be, since we're running from an installed package)
-    old_path = sys.path.copy()
-    old_dont_write = sys.dont_write_bytecode
-    # No __pycache__ next to checks.py: the suite may be a git clone or a
-    # faculty folder that gets published file by file.
-    sys.dont_write_bytecode = True
-    try:
-        spec.loader.exec_module(module)
-    except Exception as e:
-        raise LoadError(
-            f"Error importing {checks_path.name}:\\n  {type(e).__name__}: {e}\\n"
-            "Make sure the checks file is valid Python with correct gradbot imports."
-        ) from e
-    finally:
-        sys.path = old_path
-        sys.dont_write_bytecode = old_dont_write
-
-    # Copy and clear the registry
-    checks = list(_registered_checks)
-    _registered_checks.clear()
-
-    return checks
-
-
-def _topological_sort(checks: list[CheckFunction]) -> list[CheckFunction]:
-    """
-    Sort checks in topological order (dependencies first).
-
-    Uses Kahn's algorithm. Validates that:
-    - All depends_on references point to existing checks
-    - There are no cycles
-
-    Returns:
-        Checks in execution order (dependencies before dependents)
-
-    Raises:
-        LoadError: on invalid references or cycles
-    """
-    by_slug: dict[str, CheckFunction] = {}
-    for c in checks:
-        if c.slug in by_slug:
-            raise LoadError(
-                f"Two checks are both named '{c.slug}'. "
-                "Give each @gradbot.check function its own name."
-            )
-        if not isinstance(c.points, int) or isinstance(c.points, bool) or c.points < 0:
-            raise LoadError(f"Check '{c.slug}' has points={c.points!r}; points must be a whole number >= 0.")
-        by_slug[c.slug] = c
-
-    # Validate dependencies
-    for c in checks:
-        if c.depends_on is not None and c.depends_on not in by_slug:
-            raise LoadError(
-                f"Check '{c.slug}' depends on '{c.depends_on}', "
-                f"but no check with that name exists.\\n"
-                f"Available checks: {', '.join(by_slug.keys())}"
-            )
-
-    # Build adjacency list and in-degree count
-    # parent \u2192 list of children
-    graph: dict[str, list[str]] = defaultdict(list)
-    in_degree: dict[str, int] = {c.slug: 0 for c in checks}
-
-    for c in checks:
-        if c.depends_on is not None:
-            graph[c.depends_on].append(c.slug)
-            in_degree[c.slug] += 1
-
-    # Kahn's algorithm
-    # Start with all checks that have no dependencies, ordered by declaration
-    queue = deque(
-        sorted(
-            [slug for slug, deg in in_degree.items() if deg == 0],
-            key=lambda s: by_slug[s].order,
-        )
-    )
-    ordered: list[CheckFunction] = []
-
-    while queue:
-        slug = queue.popleft()
-        ordered.append(by_slug[slug])
-        for child_slug in sorted(graph[slug], key=lambda s: by_slug[s].order):
-            in_degree[child_slug] -= 1
-            if in_degree[child_slug] == 0:
-                queue.append(child_slug)
-
-    if len(ordered) != len(checks):
-        # Find the cycle
-        remaining = {c.slug for c in checks} - {c.slug for c in ordered}
-        raise LoadError(
-            f"Circular dependency detected among checks: {', '.join(remaining)}\\n"
-            "Check the 'depends_on' values in your @gradbot.check() decorators."
-        )
-
-    return ordered
-`, "gradbot/result.py": '"""\nResult dataclasses for GradBot.\n\nEvery check produces a CheckResult; every suite run produces a SuiteResult.\nThese are the core data types that flow through the entire system:\n    runner.py \u2192 result.py \u2192 reporter.py\n"""\n\nfrom __future__ import annotations\n\nimport json\nfrom dataclasses import asdict, dataclass, field\nfrom datetime import datetime, timezone\nfrom pathlib import Path\nfrom typing import Literal\n\nMode = Literal["practice", "submit"]\nStatus = Literal["pass", "fail", "skip", "error"]\n\n\n@dataclass(slots=True)\nclass CheckResult:\n    """Result of a single check execution."""\n\n    name: str                                          # human-readable check name\n    slug: str                                          # machine identifier (function name)\n    status: Status                                     # outcome\n    description: str                                   # what was being tested\n    hint: str | None = None                            # student-facing hint on failure\n    log: list[str] = field(default_factory=list)        # internal detail (--verbose only)\n    cause: str | None = None                           # underlying exception or mismatch\n    duration_ms: int = 0                               # execution time in milliseconds\n    points: int = 1                                    # how many points this check is worth\n\n    @property\n    def passed(self) -> bool:\n        return self.status == "pass"\n\n\n@dataclass(slots=True)\nclass SuiteResult:\n    """Aggregate result for an entire problem suite."""\n\n    problem: str                                       # e.g. "Two Sum"\n    topic: str                                         # e.g. "Arrays & Strings"\n    mode: Mode                                         # practice shows details, submit hides\n    checks: list[CheckResult] = field(default_factory=list)\n    general_hint: str | None = None                    # problem-wide hint from suite.yaml\n    timestamp: str = field(\n        default_factory=lambda: datetime.now(timezone.utc).isoformat()\n    )\n\n    # \u2500\u2500 Computed properties \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\n    @property\n    def total_points(self) -> int:\n        """Total possible points across all checks."""\n        return sum(c.points for c in self.checks)\n\n    @property\n    def passed_points(self) -> int:\n        """Points earned (only from passed checks)."""\n        return sum(c.points for c in self.checks if c.passed)\n\n    @property\n    def total(self) -> int:\n        """Total number of checks."""\n        return len(self.checks)\n\n    @property\n    def passed(self) -> int:\n        """Number of passed checks."""\n        return sum(1 for c in self.checks if c.passed)\n\n    @property\n    def score(self) -> float:\n        """Score as a fraction from 0.0 to 1.0."""\n        if self.total_points == 0:\n            return 0.0\n        return self.passed_points / self.total_points\n\n    # \u2500\u2500 Serialization \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\n    def to_dict(self) -> dict:\n        """Convert to a JSON-serializable dictionary."""\n        return {\n            "problem": self.problem,\n            "topic": self.topic,\n            "mode": self.mode,\n            "score": round(self.score, 4),\n            "total_points": self.total_points,\n            "passed_points": self.passed_points,\n            "total_checks": self.total,\n            "passed_checks": self.passed,\n            "general_hint": self.general_hint,\n            "timestamp": self.timestamp,\n            "checks": [asdict(c) for c in self.checks],\n        }\n\n    def to_json(self) -> str:\n        """Serialize to a JSON string."""\n        return json.dumps(self.to_dict(), indent=2, ensure_ascii=False)\n\n    def to_file(self, path: Path) -> None:\n        """Save JSON results to a file."""\n        path = Path(path)\n        path.parent.mkdir(parents=True, exist_ok=True)\n        path.write_text(self.to_json(), encoding="utf-8")\n', "gradbot/runner.py": `"""
-Check runner for GradBot.
-
-Executes checks in dependency order, handles isolation (temp dir per check),
-catches all exceptions, and produces a SuiteResult.
-"""
-
-from __future__ import annotations
-
-import tempfile
-import time
-import traceback
-from pathlib import Path
-
-from gradbot import api
-from gradbot.compiler import CompileResult, get_run_command, restrict_languages
-from gradbot.loader import CheckFunction, SuiteConfig
-from gradbot.result import CheckResult, Mode, SuiteResult
-from gradbot.sandbox import IMAGES, container_command
-from gradbot.workspace import copy_solution
-
-
-def run_suite(
-    config: SuiteConfig,
-    checks: list[CheckFunction],
-    solution_dir: Path,
-    compile_result: CompileResult,
-    mode: Mode,
-    sandbox: str | None = None,
-    default_timeout: float | None = None,
-) -> SuiteResult:
-    """
-    Execute all checks in dependency order and return a SuiteResult.
-
-    Rules:
-    - If compilation failed, ALL checks are skipped
-    - Checks run in topological order (from loader)
-    - If a check's dependency failed/skipped/errored, the check is SKIPPED
-    - Each check runs with a fresh copy of the student files in a temp dir
-    - ALL exceptions are caught \u2014 the CLI never crashes from a bad check
-
-    Args:
-        config: The parsed suite.yaml configuration
-        checks: Checks in topological (execution) order
-        solution_dir: Path to the student's solution directory
-        compile_result: Result of compiling the student's code
-        mode: "practice" or "submit"
-
-    Returns:
-        SuiteResult with all check outcomes
-    """
-    results: list[CheckResult] = []
-    # Track status by slug for dependency resolution
-    status_map: dict[str, str] = {}
-    compile_result = restrict_languages(compile_result, config.languages)
-    timeout = default_timeout or config.time_limit
-    general_hint = config.general_hint or None
-
-    # \u2500\u2500 If compilation failed, skip everything \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
-    if not compile_result.success:
-        for check in checks:
-            results.append(CheckResult(
-                name=check.name,
-                slug=check.slug,
-                status="skip",
-                description="Skipped \u2014 your code needs to compile first",
-                hint=compile_result.friendly_error or None,
-                points=check.points,
-            ))
-            status_map[check.slug] = "skip"
-
-        return SuiteResult(
-            problem=config.name,
-            topic=config.topic,
-            mode=mode,
-            checks=results,
-            general_hint=general_hint,
-        )
-
-    # \u2500\u2500 Build the run command \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
-    run_command = get_run_command(compile_result)
-
-    # \u2500\u2500 Execute each check \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
-    for check in checks:
-        # Check if dependency passed
-        if check.depends_on is not None:
-            dep_status = status_map.get(check.depends_on)
-            if dep_status != "pass":
-                result = CheckResult(
-                    name=check.name,
-                    slug=check.slug,
-                    status="skip",
-                    description=f"Skipped \u2014 depends on '{check.depends_on}' which didn't pass",
-                    hint="Fix the earlier check first, then this one will run!",
-                    points=check.points,
-                )
-                results.append(result)
-                status_map[check.slug] = "skip"
-                continue
-
-        # Run the check in isolation
-        result = _run_single_check(
-            check, solution_dir, run_command, compile_result, sandbox=sandbox, timeout=timeout,
-        )
-        results.append(result)
-        status_map[check.slug] = result.status
-
-    return SuiteResult(
-        problem=config.name,
-        topic=config.topic,
-        mode=mode,
-        checks=results,
-        general_hint=general_hint,
-    )
-
-
-def _time_limit_hint(limit: float, check_hint: str | None) -> str:
-    """Hint for a check that failed after its program was stopped at the time limit."""
-    advice = check_hint or "Look for a loop that never ends, or a step that is too slow."
-    return f"Your program was stopped at the {limit:g}-second time limit. {advice}"
-
-
-def _run_single_check(
-    check: CheckFunction,
-    solution_dir: Path,
-    run_command: list[str],
-    compile_result: CompileResult,
-    sandbox: str | None = None,
-    timeout: float | None = None,
-) -> CheckResult:
-    """
-    Run a single check function in an isolated temp directory.
-
-    Catches ALL exceptions and converts them to CheckResult.
-    Never raises \u2014 always returns a result.
-    """
-    start_time = time.perf_counter_ns()
-    log_lines: list[str] = []
-
-    try:
-        # Create isolated working directory
-        with tempfile.TemporaryDirectory(prefix="gradbot_") as temp_dir:
-            work_dir = Path(temp_dir)
-
-            # Copy student's files into the temp dir
-            _copy_solution_files(solution_dir, work_dir, compile_result)
-
-            # Adjust run command for the temp directory
-            adjusted_cmd = _adjust_command_for_workdir(
-                run_command, solution_dir, work_dir, compile_result
-            )
-
-            image = None
-            if sandbox == "docker" and adjusted_cmd:
-                # Inside the container the files are at /work, not at the host path.
-                adjusted_cmd = container_command(
-                    compile_result.language, Path(adjusted_cmd[-1]).name,
-                )
-                image = IMAGES[compile_result.language]
-
-            # Set up the API context so run(), expect_output(), etc. work
-            api.set_context(
-                solution_dir=solution_dir,
-                run_command=adjusted_cmd,
-                work_dir=work_dir,
-                sandbox=sandbox,
-                default_timeout=timeout,
-                image=image,
-            )
-
-            try:
-                # Execute the check function
-                check.func()
-
-                # If we get here, the check passed
-                elapsed_ms = (time.perf_counter_ns() - start_time) // 1_000_000
-                return CheckResult(
-                    name=check.name,
-                    slug=check.slug,
-                    status="pass",
-                    description=check.name,
-                    duration_ms=elapsed_ms,
-                    points=check.points,
-                    log=log_lines,
-                )
-
-            except api.CheckFailure as e:
-                elapsed_ms = (time.perf_counter_ns() - start_time) // 1_000_000
-                # The hint passed to the failing call, then the check's own
-                # hint, then the generic one for that kind of failure.
-                hint = e.hint or check.hint or e.default_hint or "Try reviewing your approach!"
-                cause = str(e)
-                limit = api.timed_out_after()
-                if limit is not None:
-                    # An output mismatch after a timeout is really a timeout.
-                    cause = f"Timed out after {limit:g} s. {cause}"
-                    if not e.hint:
-                        hint = _time_limit_hint(limit, check.hint)
-
-                log_lines.append(f"CheckFailure: {e}")
-                if hasattr(e, "expected") and e.expected is not None:
-                    log_lines.append(f"  Expected: {e.expected!r}")
-                if hasattr(e, "actual") and e.actual is not None:
-                    log_lines.append(f"  Actual:   {e.actual!r}")
-
-                return CheckResult(
-                    name=check.name,
-                    slug=check.slug,
-                    status="fail",
-                    description=check.name,
-                    hint=hint,
-                    cause=cause,
-                    duration_ms=elapsed_ms,
-                    points=check.points,
-                    log=log_lines,
-                )
-
-            except AssertionError as e:
-                # Support plain assert statements in checks
-                elapsed_ms = (time.perf_counter_ns() - start_time) // 1_000_000
-                # The assert message can contain the expected answer, so it
-                # goes to cause (faculty only), never to the hint.
-                hint = check.hint or "One of the assertions in this check failed."
-                cause = str(e) or "Assertion failed"
-                limit = api.timed_out_after()
-                if limit is not None:
-                    cause = f"Timed out after {limit:g} s. {cause}"
-                    hint = _time_limit_hint(limit, check.hint)
-                log_lines.append(f"AssertionError: {e}")
-
-                return CheckResult(
-                    name=check.name,
-                    slug=check.slug,
-                    status="fail",
-                    description=check.name,
-                    hint=hint,
-                    cause=cause,
-                    duration_ms=elapsed_ms,
-                    points=check.points,
-                    log=log_lines,
-                )
-
-            except Exception as e:
-                # Unexpected error in the check itself
-                elapsed_ms = (time.perf_counter_ns() - start_time) // 1_000_000
-                tb = traceback.format_exc()
-                log_lines.append(f"Unexpected error: {type(e).__name__}: {e}")
-                log_lines.append(tb)
-
-                return CheckResult(
-                    name=check.name,
-                    slug=check.slug,
-                    status="error",
-                    description=check.name,
-                    hint="Something unexpected went wrong with this check. Ask your teacher for help!",
-                    cause=f"{type(e).__name__}: {e}",
-                    duration_ms=elapsed_ms,
-                    points=check.points,
-                    log=log_lines,
-                )
-            finally:
-                api.clear_context()
-
-    except Exception as e:
-        # Even the temp dir setup failed
-        elapsed_ms = (time.perf_counter_ns() - start_time) // 1_000_000
-        return CheckResult(
-            name=check.name,
-            slug=check.slug,
-            status="error",
-            description=check.name,
-            hint="GradBot had trouble setting up this check. Ask your teacher for help!",
-            cause=f"Setup error: {type(e).__name__}: {e}",
-            duration_ms=elapsed_ms,
-            points=check.points,
-        )
-
-
-def _copy_solution_files(
-    solution_dir: Path, work_dir: Path, compile_result: CompileResult
-) -> None:
-    """Copy the student's files (and any build output beside them) into the work dir."""
-    copy_solution(solution_dir, work_dir)
-
-
-def _adjust_command_for_workdir(
-    run_command: list[str],
-    original_dir: Path,
-    work_dir: Path,
-    compile_result: CompileResult,
-) -> list[str]:
-    """
-    Adjust the run command to work in the new temp directory.
-
-    For compiled languages, the binary path needs to point to the copy
-    in the work dir. For interpreted languages, the script path changes.
-    """
-    if not run_command:
-        return []
-
-    adjusted = list(run_command)
-    lang = compile_result.language
-
-    if lang == "python":
-        # Replace the script path to point to the work dir
-        if len(adjusted) >= 2:
-            original_script = Path(adjusted[1])
-            adjusted[1] = str(work_dir / original_script.name)
-    elif lang in ("c", "cpp"):
-        # The binary was copied to work_dir
-        if adjusted:
-            original_binary = Path(adjusted[0])
-            adjusted[0] = str(work_dir / original_binary.name)
-    elif lang == "java":
-        # Java runs by class name, but needs the work_dir as classpath
-        if len(adjusted) >= 2:
-            # java -cp work_dir ClassName
-            adjusted = ["java", "-cp", str(work_dir), adjusted[-1]]
-
-    return adjusted
-`, "gradbot/sandbox.py": '"""Run a student program in Docker: no network, one mount, resource limits.\n\nUsed by the grader workflow (``--sandbox docker``). The work directory is\nmounted at ``/work`` and the command uses container paths, never host paths.\nC and C++ are linked statically in this mode, so the binary does not depend\non the host\'s glibc matching the image\'s. Java is compiled with\n``--release JAVA_RELEASE``, so a newer host JDK still writes class files the\nimage\'s JRE can load.\n"""\n\nfrom __future__ import annotations\n\nimport logging\nimport os\nimport subprocess\nfrom pathlib import Path\n\nfrom gradbot.errors import UserError\n\nlogger = logging.getLogger("gradbot.sandbox")\n\nCONTAINER_WORKDIR = "/work"\n\n# The Java image\'s JRE version. Docker-mode Java is compiled for it.\nJAVA_RELEASE = 21\n\nIMAGES = {\n    "python": "python:3.12-slim",\n    "c": "debian:bookworm-slim",\n    "cpp": "debian:bookworm-slim",\n    "java": f"eclipse-temurin:{JAVA_RELEASE}-jre",\n}\n\n# Per container. Generous for DSA solutions; a fork bomb or a runaway\n# allocation stops here instead of taking down the runner.\n_LIMITS = ["--memory", "512m", "--pids-limit", "256", "--cpus", "1"]\n\n\ndef container_command(language: str, entry: str) -> list[str]:\n    """The command inside the container for an entry file (or Java class) in /work."""\n    if language == "python":\n        return ["python", f"{CONTAINER_WORKDIR}/{entry}"]\n    if language in ("c", "cpp"):\n        return [f"{CONTAINER_WORKDIR}/{entry}"]\n    if language == "java":\n        return ["java", "-cp", CONTAINER_WORKDIR, entry]\n    raise ValueError(f"no sandbox command for {language}")\n\n\ndef container_argv(\n    work_dir: Path,\n    command: list[str],\n    image: str = IMAGES["python"],\n    name: str | None = None,\n) -> list[str]:\n    """Argv for ``docker run`` of ``command`` with only ``work_dir`` mounted at ``/work``."""\n    host = Path(work_dir).resolve()\n    argv = [\n        "docker",\n        "run",\n        "--rm",\n        "-i",  # forward stdin: the program reads its input from it\n        "--network",\n        "none",\n        *_LIMITS,\n        "--security-opt",\n        "no-new-privileges",\n        "-e",\n        "PYTHONIOENCODING=utf-8",\n        "-e",\n        "PYTHONDONTWRITEBYTECODE=1",\n        "-v",\n        f"{host}:{CONTAINER_WORKDIR}",\n        "-w",\n        CONTAINER_WORKDIR,\n    ]\n    if name:\n        argv += ["--name", name]\n    if hasattr(os, "getuid"):\n        # Not root inside the container, and files it writes stay deletable.\n        argv += ["--user", f"{os.getuid()}:{os.getgid()}"]\n    return [*argv, image, *command]\n\n\ndef kill(name: str) -> None:\n    """Stop a container whose ``docker run`` client timed out. Best effort."""\n    try:\n        subprocess.run(["docker", "kill", name], capture_output=True, timeout=30)\n    except (OSError, subprocess.TimeoutExpired) as exc:\n        logger.warning("could not kill container %s: %s", name, exc)\n\n\ndef ensure_image(image: str) -> None:\n    """Pull ``image`` now, so the download never counts against a check\'s timeout."""\n    try:\n        present = subprocess.run(\n            ["docker", "image", "inspect", image], capture_output=True, timeout=60,\n        ).returncode == 0\n        if present:\n            return\n        pulled = subprocess.run(\n            ["docker", "pull", image], capture_output=True, text=True, timeout=900,\n        )\n    except FileNotFoundError:\n        raise UserError("--sandbox docker needs Docker, and the docker command was not found.") from None\n    except subprocess.TimeoutExpired:\n        raise UserError(f"Timed out pulling the Docker image {image}.") from None\n    if pulled.returncode != 0:\n        raise UserError(f"Couldn\'t pull the Docker image {image}: {pulled.stderr.strip()[:300]}")\n', "gradbot/visibility.py": '"""Student vs faculty views of a suite result.\n\nFaculty gets the full dict. Students get the same summary, but each check\nkeeps only the fields safe to post: expected output lives in cause and log.\n"""\n\nfrom __future__ import annotations\n\nfrom gradbot.result import SuiteResult\n\n_STUDENT_CHECK_KEYS = (\n    "name",\n    "slug",\n    "status",\n    "description",\n    "hint",\n    "points",\n    "duration_ms",\n)\n\n\ndef faculty_payload(result: SuiteResult) -> dict:\n    """Full suite dict, including cause and log."""\n    return result.to_dict()\n\n\ndef student_payload(result: SuiteResult) -> dict:\n    """Suite dict with cause and log stripped from every check."""\n    payload = result.to_dict()\n    payload["checks"] = [\n        {key: check[key] for key in _STUDENT_CHECK_KEYS}\n        for check in payload["checks"]\n    ]\n    return payload\n', "gradbot/workspace.py": '"""\nWorkspace utilities for GradBot.\n\nCopy a student\'s folder without dotfiles or bytecode, and stage a private\ncopy that compilers may write into.\n"""\n\nfrom __future__ import annotations\n\nimport shutil\nimport tempfile\nfrom contextlib import contextmanager\nfrom pathlib import Path\n\n\ndef copy_solution(source: Path, dest: Path) -> None:\n    """Copy a student\'s folder into ``dest``, leaving out dotfiles and ``__pycache__``.\n\n    ``.git`` and editor folders are skipped so a large repository history is\n    never copied once per check.\n    """\n    dest.mkdir(parents=True, exist_ok=True)\n    for item in Path(source).iterdir():\n        if item.name.startswith(".") or item.name == "__pycache__":\n            continue\n        target = dest / item.name\n        if item.is_dir():\n            shutil.copytree(\n                item, target, dirs_exist_ok=True,\n                ignore=shutil.ignore_patterns(".*", "__pycache__"),\n            )\n        else:\n            shutil.copy2(item, target)\n\n\n@contextmanager\ndef staged_solution(source: Path):\n    """Yield a private copy of the student\'s folder that compilers may write into."""\n    with tempfile.TemporaryDirectory(prefix="gradbot_stage_") as tmpdir:\n        stage = Path(tmpdir) / "solution"\n        copy_solution(Path(source), stage)\n        yield stage\n', "engine_bridge.py": '# SPDX-License-Identifier: GPL-3.0-only\n"""Adapter between vendored GradBot (unchanged) and the GradBot Exam hosts.\n\nGradBot expects PyYAML, a real ``subprocess`` and native compilers. Inside\nPyodide none of those exist, so this module swaps the seams without editing\nGradBot:\n\n- ``yaml``: a tiny module whose ``safe_load`` calls a YAML parser the host\n  passes in (the JS ``yaml`` package, YAML 1.1 rules like PyYAML).\n- ``gradbot.api.subprocess``: replaced by an object whose ``run`` asks the\n  host to run the student program. GradBot\'s own ``run()`` still builds the\n  RunResult, records ``timed_out_after`` and so produces the same hints.\n- compiling: Python uses GradBot\'s ``compile_solution`` (entry-point rules and\n  ``compile()`` syntax check). C/C++ are compiled by the host before the suite\n  and reported here as a GradBot ``CompileResult``.\n\nProgram runs have two modes. With a synchronous host (the Node grader) every\nrun is executed on the spot. Without one (the browser) a run that is not in\nthe job\'s cache is recorded as a miss and ``NeedRun`` is raised; the host runs\nthe missing programs and calls ``grade_round`` again, which replays the suite from\nthe start with the cache filled. Check functions are re-imported every round,\nand ``random`` is seeded per check, so each replay asks for the same runs.\n"""\n\nfrom __future__ import annotations\n\nimport hashlib\nimport json\nimport random\nimport shutil\nimport subprocess as _subprocess\nimport sys\nimport tempfile\nimport time as _time\nimport types\nfrom pathlib import Path\n\n\n# \u2500\u2500 yaml shim (must exist before gradbot.loader is imported) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\n\nclass YAMLError(Exception):\n    """Raised when suite.yaml can\'t be parsed."""\n\n\n_yaml_parse = None  # host function: text -> JSON string\n\n\ndef _safe_load(text):\n    if _yaml_parse is None:\n        raise YAMLError("no YAML parser was installed by the engine host")\n    try:\n        parsed = _yaml_parse(str(text))\n    except Exception as exc:  # a JS error arrives as JsException\n        raise YAMLError(str(exc)) from None\n    return json.loads(str(parsed))\n\n\n_yaml_module = types.ModuleType("yaml")\n_yaml_module.safe_load = _safe_load\n_yaml_module.YAMLError = YAMLError\nsys.modules["yaml"] = _yaml_module\n\n\ndef set_yaml_parser(fn) -> None:\n    global _yaml_parse\n    _yaml_parse = fn\n\n\n# GradBot imports only after the shim is in place.\nfrom gradbot import api, compiler, loader, runner  # noqa: E402\nfrom gradbot.compiler import CompileResult  # noqa: E402\nfrom gradbot.result import SuiteResult  # noqa: E402\nfrom gradbot.visibility import faculty_payload, student_payload  # noqa: E402\n\n\nclass NeedRun(BaseException):\n    """A program run the host has not done yet. BaseException so checks that\n    catch Exception don\'t swallow it; the bridge also detects misses after the\n    suite returns, in case a check catches everything."""\n\n\n_SOURCE_NAMES = {"python": "solution.py", "c": "solution.c", "cpp": "solution.cpp"}\n\n\nclass _Job:\n    def __init__(self, job_id: str):\n        self.id = job_id\n        self.cache: dict[str, dict] = {}\n        self.misses: list[dict] = []\n        self.host_run = None\n        self.language = "python"\n        self.set_name = "public"\n        self.slug = ""\n        self.index = 0\n        self.virtual_ns = 0\n\n    def run(self, cmd, input, timeout):\n        """Stand-in for subprocess.run inside gradbot.api.run."""\n        if isinstance(input, (bytes, bytearray)):\n            input = bytes(input).decode("utf-8", errors="replace")\n        stdin = "" if input is None else str(input)\n        # GradBot\'s command is [interpreter, script, *args] or [binary, *args].\n        args = [str(a) for a in (cmd[2:] if self.language == "python" else cmd[1:])]\n        limit = float(timeout) if timeout is not None else float(api.DEFAULT_TIMEOUT)\n        digest = hashlib.sha256(json.dumps([stdin, args, limit]).encode("utf-8")).hexdigest()\n        key = f"{self.set_name}\\x1f{self.slug}\\x1f{self.index}\\x1f{digest}"\n        self.index += 1\n\n        outcome = self.cache.get(key)\n        if outcome is not None:\n            # Replayed from the cache: let GradBot\'s check timer see the time\n            # the program really took.\n            self.virtual_ns += int(outcome.get("duration_ms", 0)) * 1_000_000\n        elif self.host_run is not None:\n            outcome = json.loads(str(self.host_run(json.dumps(\n                {"key": key, "stdin": stdin, "args": args, "timeout": limit}\n            ))))\n            self.cache[key] = outcome\n        else:\n            self.misses.append({"key": key, "stdin": stdin, "args": args, "timeout": limit})\n            raise NeedRun(key)\n\n        if outcome.get("timed_out"):\n            raise _subprocess.TimeoutExpired(\n                cmd, limit, output=outcome.get("stdout", ""), stderr=outcome.get("stderr", ""),\n            )\n        return _subprocess.CompletedProcess(\n            cmd, int(outcome.get("exit_code", 0)), outcome.get("stdout", ""), outcome.get("stderr", ""),\n        )\n\n\n_jobs: dict[str, _Job] = {}\n_current: _Job | None = None\n\n\nclass _SubprocessSeam:\n    """What gradbot.api sees as ``subprocess``."""\n\n    TimeoutExpired = _subprocess.TimeoutExpired\n    CompletedProcess = _subprocess.CompletedProcess\n    PIPE = _subprocess.PIPE\n\n    @staticmethod\n    def run(cmd, input=None, timeout=None, **_kwargs):\n        if _current is None:\n            raise OSError("no grading job is active")\n        return _current.run(list(cmd), input, timeout)\n\n\nclass _TimeSeam:\n    """gradbot.runner\'s clock: real time plus the time of replayed runs."""\n\n    @staticmethod\n    def perf_counter_ns():\n        extra = _current.virtual_ns if _current is not None else 0\n        return _time.perf_counter_ns() + extra\n\n    def __getattr__(self, name):\n        return getattr(_time, name)\n\n\napi.subprocess = _SubprocessSeam\nrunner.time = _TimeSeam()\n\n\n# \u2500\u2500 host entry points \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\n\ndef begin(job_id: str) -> None:\n    _jobs[job_id] = _Job(job_id)\n\n\ndef end(job_id: str) -> None:\n    _jobs.pop(job_id, None)\n\n\ndef feed(job_id: str, outcomes_json: str) -> None:\n    """Store outcomes of runs the host did: {key: {stdout, stderr, exit_code, timed_out, duration_ms}}."""\n    job = _jobs[job_id]\n    job.cache.update(json.loads(outcomes_json))\n\n\ndef inspect(suite_yaml: str) -> str:\n    """suite.yaml facts the host needs before grading (languages, time limit)."""\n    with tempfile.TemporaryDirectory(prefix="gb_suite_") as tmp:\n        Path(tmp, "suite.yaml").write_text(suite_yaml, encoding="utf-8")\n        try:\n            config = loader.load_suite_config(Path(tmp))\n        except loader.LoadError as exc:\n            return json.dumps({"error": _clean_paths(str(exc), tmp)})\n    return json.dumps({\n        "name": config.name, "topic": config.topic,\n        "languages": config.languages, "time_limit": config.time_limit,\n    })\n\n\ndef python_syntax(source: str) -> str:\n    """\'\' if the program compiles, else the error as GradBot prints it."""\n    with tempfile.TemporaryDirectory(prefix="gb_py_") as tmp:\n        Path(tmp, "solution.py").write_text(source, encoding="utf-8")\n        result = compiler.compile_solution(Path(tmp), "python")\n    return "" if result.success else (result.error_output or result.friendly_error)\n\n\ndef friendly_compile_error(raw: str, language: str) -> str:\n    return compiler._extract_friendly_error(raw, language)\n\n\ndef grade_round(job_id: str, spec_json: str, host_run=None) -> str:\n    """Run the requested check sets once. Returns {"status": "need", "runs": [...]}\n    when programs must be run first, else {"status": "done", ...outcome}."""\n    global _current\n    spec = json.loads(spec_json)\n    job = _jobs[job_id]\n    job.host_run = host_run\n    job.misses = []\n    job.virtual_ns = 0\n    job.language = spec["language"]\n    _current = job\n    try:\n        return json.dumps(_grade(job, spec))\n    finally:\n        _current = None\n        job.host_run = None\n\n\ndef _grade(job: _Job, spec: dict) -> dict:\n    which = spec.get("which", "public")\n    sets = {"public": ["public"], "hidden": ["hidden"], "both": ["public", "hidden"]}[which]\n    language = spec["language"]\n    faculty_log = list(spec.get("faculty_log") or [])\n\n    with tempfile.TemporaryDirectory(prefix="gb_job_") as tmp:\n        suite_dir = Path(tmp, "suite")\n        suite_dir.mkdir()\n        Path(suite_dir, "suite.yaml").write_text(spec["suite_yaml"], encoding="utf-8")\n        files = {"public": "checks.py", "hidden": "checks_hidden.py"}\n        Path(suite_dir, "checks.py").write_text(spec.get("checks_py") or "", encoding="utf-8")\n        if spec.get("checks_hidden_py") is not None:\n            Path(suite_dir, "checks_hidden.py").write_text(spec["checks_hidden_py"], encoding="utf-8")\n\n        loaded = []\n        try:\n            for set_name in sets:\n                config, checks = loader.load_checks(suite_dir, files[set_name])\n                loaded.append((set_name, config, checks))\n        except loader.LoadError as exc:\n            return _suite_error(_clean_paths(str(exc), tmp), faculty_log)\n\n        config = loaded[0][1]\n        stage = Path(tmp, "solution")\n        stage.mkdir()\n        source_name = _SOURCE_NAMES[language]\n        Path(stage, source_name).write_text(spec["source"], encoding="utf-8")\n\n        allowed = language in config.languages\n        if allowed or language == "python":\n            compile_result = _compile(stage, language, source_name, spec.get("compile"))\n        else:\n            # The host doesn\'t compile a language the problem refuses; GradBot\'s\n            # restrict_languages below turns this into its "This problem accepts" message.\n            compile_result = CompileResult(\n                success=True, language=language, binary_path=str(stage / "solution"),\n                source_files=[source_name],\n            )\n        compile_result = compiler.restrict_languages(compile_result, config.languages)\n\n        results: list[tuple[str, SuiteResult]] = []\n        for set_name, set_config, checks in loaded:\n            job.set_name = set_name\n            for check in checks:\n                _wrap(job, set_name, check)\n            if compile_result.success:\n                # A fresh copy per set, like grade dev compiling into a stage.\n                set_stage = Path(tmp, f"stage_{set_name}")\n                shutil.copytree(stage, set_stage)\n                cr = CompileResult(\n                    success=True, language=compile_result.language,\n                    binary_path=str(set_stage / Path(compile_result.binary_path).name),\n                    source_files=list(compile_result.source_files),\n                )\n            else:\n                set_stage, cr = stage, compile_result\n            result = runner.run_suite(\n                set_config, checks, set_stage, cr, "practice",\n                default_timeout=spec.get("time_limit"),\n            )\n            results.append((set_name, result))\n\n    if job.misses:\n        return {"status": "need", "runs": job.misses}\n\n    combined = SuiteResult(\n        problem=results[0][1].problem,\n        topic=results[0][1].topic,\n        mode=results[0][1].mode,\n        checks=[c for _, r in results for c in r.checks],\n        general_hint=results[0][1].general_hint,\n        timestamp=results[0][1].timestamp,\n    )\n    faculty = faculty_payload(combined)\n    student = student_payload(combined)\n    for set_name, result in results:\n        faculty[set_name] = faculty_payload(result)\n        student[set_name] = student_payload(result)\n    faculty["log"] = faculty_log\n\n    if not allowed:\n        verdict = "error"\n    elif not compile_result.success:\n        verdict = "compile_error"\n    elif all(c.status == "pass" for c in combined.checks):\n        verdict = "accepted"\n    elif any(c.status == "error" for c in combined.checks):\n        verdict = "error"\n    elif combined.passed_points > 0:\n        verdict = "partial"\n    else:\n        verdict = "failed"\n\n    compile_error = None\n    if not compile_result.success:\n        compile_error = compile_result.error_output or compile_result.friendly_error\n\n    return {\n        "status": "done",\n        "compiled": bool(compile_result.success),\n        "compile_error": compile_error,\n        "faculty": faculty,\n        "student": student,\n        "score": combined.passed_points,\n        "max_score": combined.total_points,\n        "verdict": verdict,\n    }\n\n\ndef _compile(stage: Path, language: str, source_name: str, host_compile: dict | None) -> CompileResult:\n    if language == "python":\n        return compiler.compile_solution(stage, "python")\n    host_compile = host_compile or {}\n    if host_compile.get("success"):\n        binary = stage / "solution"\n        binary.write_bytes(b"")  # the real binary lives in the host\n        return CompileResult(\n            success=True, language=language, binary_path=str(binary), source_files=[source_name],\n        )\n    if host_compile.get("timed_out"):\n        return CompileResult(\n            success=False, language=language,\n            error_output=host_compile.get("diagnostics", ""),\n            friendly_error="Compilation took too long \u2014 that shouldn\'t happen!",\n            source_files=[source_name],\n        )\n    raw = host_compile.get("diagnostics", "")\n    return CompileResult(\n        success=False, language=language, error_output=raw,\n        friendly_error=compiler._extract_friendly_error(raw, language),\n        source_files=[source_name],\n    )\n\n\ndef _wrap(job: _Job, set_name: str, check) -> None:\n    func = check.func\n    slug = check.slug\n\n    def wrapped():\n        job.set_name = set_name\n        job.slug = slug\n        job.index = 0\n        random.seed(f"{slug}")\n        try:\n            return func()\n        except NeedRun:\n            # Placeholder result: this round is thrown away once misses exist,\n            # and the check\'s dependents are skipped until it can really run.\n            raise api.CheckFailure("waiting for a program run") from None\n\n    wrapped.__name__ = getattr(func, "__name__", slug)\n    check.func = wrapped\n\n\ndef _suite_error(message: str, faculty_log: list[str]) -> dict:\n    def payload(extra: dict) -> dict:\n        base = {\n            "problem": "Unnamed Problem", "topic": "General", "mode": "practice",\n            "score": 0.0, "total_points": 0, "passed_points": 0,\n            "total_checks": 0, "passed_checks": 0, "general_hint": None,\n            "timestamp": SuiteResult(problem="", topic="", mode="practice").timestamp,\n            "checks": [],\n        }\n        base.update(extra)\n        return base\n\n    return {\n        "status": "done",\n        "compiled": False,\n        "compile_error": None,\n        "faculty": payload({"error": message, "log": faculty_log + [message]}),\n        "student": payload({"error": "The tests for this problem could not be loaded. Tell your teacher."}),\n        "score": 0,\n        "max_score": 0,\n        "verdict": "error",\n    }\n\n\ndef _clean_paths(message: str, tmp: str) -> str:\n    """Temp paths mean nothing to the reader of a payload."""\n    resolved = str(Path(tmp).resolve())\n    return message.replace(resolved + "/suite", "the suite").replace(tmp + "/suite", "the suite")\n' };
+var CHECKER_PY_FILES = { "gradbot/__init__.py": '"""\r\nGradBot \u2014 A CLI grading tool for coding-cohort students, mainly DSA and competitive programming.\r\n\r\nThis package provides the core grading engine and a public API\r\nfor check suite authors to write problem checks.\r\n"""\r\n\r\n__version__ = "1.0.0"\r\n\r\n# \u2500\u2500 Public API re-exports for check suite authors \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r\n# These are used inside checks.py files:\r\n#   import gradbot\r\n#   @gradbot.check(...)\r\n#   def test_basic():\r\n#       result = gradbot.run(input="...")\r\n#       gradbot.expect_output(result.stdout, "expected")\r\n\r\nfrom gradbot.api import (\r\n    CheckFailure,\r\n    RunResult,\r\n    expect_exit,\r\n    expect_output,\r\n    expect_sequence,\r\n    file_exists,\r\n    run,\r\n)\r\nfrom gradbot.loader import check\r\n\r\n__all__ = [\r\n    "__version__",\r\n    "check",\r\n    "run",\r\n    "expect_output",\r\n    "expect_exit",\r\n    "expect_sequence",\r\n    "file_exists",\r\n    "CheckFailure",\r\n    "RunResult",\r\n]\r\n', "gradbot/api.py": '"""\r\nPublic API for GradBot check suite authors.\r\n\r\nThis module provides the functions that check authors use inside ``checks.py``\r\nto run student programs and validate their output. Example::\r\n\r\n    import gradbot\r\n\r\n    @gradbot.check("Basic case works", points=1)\r\n    def test_basic():\r\n        result = gradbot.run(input="4\\\\n2 7 11 15\\\\n9\\\\n")\r\n        gradbot.expect_output(result.stdout.strip(), "0 1")\r\n\r\nStudent programs run through ``subprocess.run``. Input is provided all at once\r\nvia stdin pipe, which is sufficient for DSA problems.\r\n"""\r\n\r\nfrom __future__ import annotations\r\n\r\nimport os\r\nimport re\r\nimport subprocess\r\nimport threading\r\nimport uuid\r\nfrom dataclasses import dataclass\r\nfrom pathlib import Path\r\nfrom typing import Literal\r\n\r\nfrom gradbot.sandbox import IMAGES, container_argv, kill\r\n\r\n\r\nclass CheckFailure(Exception):\r\n    """\r\n    Raised inside a check to signal failure.\r\n\r\n    The ``hint`` is shown to the student. In submit mode, this is the ONLY\r\n    information they get \u2014 no diffs, no expected output.\r\n    """\r\n\r\n    def __init__(self, message: str, hint: str | None = None, default_hint: str | None = None):\r\n        super().__init__(message)\r\n        self.hint = hint                    # written by the check author for this failure\r\n        self.default_hint = default_hint    # generic; used only if the check has no hint either\r\n        self.expected: str | None = None\r\n        self.actual: str | None = None\r\n\r\n\r\nclass OutputMismatch(CheckFailure):\r\n    """Raised when expected output doesn\'t match actual output."""\r\n\r\n    def __init__(\r\n        self,\r\n        expected: str,\r\n        actual: str,\r\n        hint: str | None = None,\r\n        mode: str = "exact",\r\n    ):\r\n        super().__init__(\r\n            f"Expected {_truncate(expected)}, got {_truncate(actual)}",\r\n            hint=hint,\r\n            default_hint="Your output doesn\'t match what was expected. Check the format!",\r\n        )\r\n        self.expected = expected\r\n        self.actual = actual\r\n\r\n\r\n@dataclass(frozen=True)\r\nclass RunResult:\r\n    """Result of running a student\'s program."""\r\n\r\n    stdout: str\r\n    stderr: str\r\n    exit_code: int\r\n    timed_out: bool\r\n\r\n\r\n# \u2500\u2500 Thread-local state for the current check context \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r\n# Set by runner.py before each check executes\r\n_context = threading.local()\r\n\r\n\r\ndef _get_context():\r\n    """Get the current check execution context."""\r\n    return {\r\n        "solution_dir": getattr(_context, "solution_dir", None),\r\n        "run_command": getattr(_context, "run_command", None),\r\n        "work_dir": getattr(_context, "work_dir", None),\r\n        "sandbox": getattr(_context, "sandbox", None),\r\n        "default_timeout": getattr(_context, "default_timeout", None),\r\n        "image": getattr(_context, "image", None),\r\n    }\r\n\r\n\r\ndef timed_out_after() -> float | None:\r\n    """The time limit, in seconds, of a run in the current check that was stopped, else None."""\r\n    return getattr(_context, "timed_out_after", None)\r\n\r\n\r\ndef set_context(\r\n    solution_dir: Path,\r\n    run_command: list[str],\r\n    work_dir: Path,\r\n    sandbox: str | None = None,\r\n    default_timeout: float | None = None,\r\n    image: str | None = None,\r\n) -> None:\r\n    """Set the context for the current check. Called by runner.py."""\r\n    _context.solution_dir = solution_dir\r\n    _context.run_command = run_command\r\n    _context.work_dir = work_dir\r\n    _context.sandbox = sandbox\r\n    _context.default_timeout = default_timeout\r\n    _context.image = image\r\n    _context.timed_out_after = None\r\n\r\n\r\ndef clear_context() -> None:\r\n    """Clear the current check context."""\r\n    _context.solution_dir = None\r\n    _context.run_command = None\r\n    _context.work_dir = None\r\n    _context.sandbox = None\r\n    _context.default_timeout = None\r\n    _context.image = None\r\n    _context.timed_out_after = None\r\n\r\n\r\n# \u2500\u2500 Public API functions \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r\n\r\n\r\nDEFAULT_TIMEOUT = 5.0\r\n\r\n\r\ndef run(input: str = "", timeout: float | None = None, args: list[str] | None = None) -> RunResult:\r\n    """\r\n    Run the student\'s program with the given stdin input.\r\n\r\n    Args:\r\n        input: String to feed to stdin (newlines separate lines)\r\n        timeout: Maximum seconds to wait before killing the process. When\r\n            omitted: ``--timeout`` if given, else suite.yaml ``time_limit``,\r\n            else 5 seconds.\r\n        args: Additional command-line arguments to pass to the program\r\n\r\n    Returns:\r\n        RunResult with stdout, stderr, exit_code, and timed_out flag\r\n\r\n    Raises:\r\n        CheckFailure: if there\'s no program to run (context not set)\r\n    """\r\n    ctx = _get_context()\r\n    cmd = ctx["run_command"]\r\n    work_dir = ctx["work_dir"]\r\n\r\n    if not cmd:\r\n        raise CheckFailure(\r\n            "No program to run \u2014 check that your code compiled successfully.",\r\n            hint="Make sure your solution file is in the right place!",\r\n        )\r\n\r\n    if timeout is None:\r\n        timeout = ctx["default_timeout"] or DEFAULT_TIMEOUT\r\n\r\n    full_cmd = list(cmd)\r\n    if args:\r\n        full_cmd.extend(args)\r\n    container = None\r\n    if ctx["sandbox"] == "docker":\r\n        container = f"gradbot-{uuid.uuid4().hex[:12]}"\r\n        full_cmd = container_argv(\r\n            Path(work_dir), full_cmd, image=ctx["image"] or IMAGES["python"], name=container,\r\n        )\r\n\r\n    try:\r\n        result = subprocess.run(\r\n            full_cmd,\r\n            input=input,\r\n            capture_output=True,\r\n            # Decode as UTF-8 whatever the locale is, and never raise on\r\n            # bytes that aren\'t UTF-8: a garbled answer is a wrong answer,\r\n            # not a grader crash.\r\n            encoding="utf-8",\r\n            errors="replace",\r\n            timeout=timeout,\r\n            cwd=str(work_dir),\r\n            env=_child_env(),\r\n        )\r\n        return RunResult(\r\n            stdout=result.stdout,\r\n            stderr=result.stderr,\r\n            exit_code=result.returncode,\r\n            timed_out=False,\r\n        )\r\n    except subprocess.TimeoutExpired as e:\r\n        if container:\r\n            # Killing the docker client leaves the container running.\r\n            kill(container)\r\n        # The runner tells the student about the time limit if the check fails.\r\n        _context.timed_out_after = timeout\r\n        return RunResult(\r\n            stdout=_as_text(e.stdout),\r\n            stderr=_as_text(e.stderr),\r\n            exit_code=-1,\r\n            timed_out=True,\r\n        )\r\n    except OSError as e:\r\n        raise CheckFailure(\r\n            f"Couldn\'t run the program: {e}",\r\n            hint="Something went wrong trying to run your code. Ask your teacher for help!",\r\n        ) from e\r\n\r\n\r\ndef expect_output(\r\n    actual: str,\r\n    expected: str,\r\n    mode: Literal["exact", "contains", "regex"] = "exact",\r\n    hint: str | None = None,\r\n) -> None:\r\n    """\r\n    Assert that the actual output matches the expected output.\r\n\r\n    Args:\r\n        actual: The actual output from the student\'s program\r\n        expected: The expected output\r\n        mode: Matching mode:\r\n            - "exact": strings must match exactly (after stripping)\r\n            - "contains": expected must appear somewhere in actual\r\n            - "regex": expected is treated as a regex pattern\r\n        hint: Optional student-facing hint on failure\r\n\r\n    Raises:\r\n        OutputMismatch: if the output doesn\'t match\r\n    """\r\n    if mode == "exact":\r\n        if actual.strip() == expected.strip():\r\n            return\r\n    elif mode == "contains":\r\n        if expected in actual:\r\n            return\r\n    elif mode == "regex":\r\n        if re.search(expected, actual):\r\n            return\r\n    else:\r\n        raise ValueError(f"Unknown match mode: {mode}")\r\n\r\n    raise OutputMismatch(expected, actual, hint=hint, mode=mode)\r\n\r\n\r\ndef expect_exit(result: RunResult, code: int = 0, hint: str | None = None) -> None:\r\n    """\r\n    Assert that the program exited with the given exit code.\r\n\r\n    Args:\r\n        result: RunResult from a previous ``run()`` call\r\n        code: Expected exit code (default: 0)\r\n        hint: Optional hint on failure\r\n\r\n    Raises:\r\n        CheckFailure: if exit code doesn\'t match or program timed out\r\n    """\r\n    if result.timed_out:\r\n        raise CheckFailure(\r\n            f"Program timed out (expected exit code {code})",\r\n            hint=hint,\r\n            default_hint="Your program took too long! Make sure it exits cleanly.",\r\n        )\r\n\r\n    if result.exit_code != code:\r\n        raise CheckFailure(\r\n            f"Expected exit code {code}, got {result.exit_code}",\r\n            hint=hint,\r\n            default_hint=(\r\n                f"Your program exited with code {result.exit_code} instead of {code}.\\n"\r\n                "An exit code of 0 means success. Check for errors in your code!"\r\n            ),\r\n        )\r\n\r\n\r\ndef file_exists(filename: str, hint: str | None = None) -> None:\r\n    """\r\n    Assert that a file exists in the solution directory.\r\n\r\n    Args:\r\n        filename: Name of the file to check for\r\n        hint: Optional hint on failure\r\n\r\n    Raises:\r\n        CheckFailure: if the file doesn\'t exist\r\n    """\r\n    ctx = _get_context()\r\n    work_dir = ctx["work_dir"]\r\n\r\n    if work_dir is None:\r\n        raise CheckFailure("Internal error: no working directory set.")\r\n\r\n    filepath = Path(work_dir) / filename\r\n    if not filepath.exists():\r\n        raise CheckFailure(\r\n            f"File \'{filename}\' not found",\r\n            hint=hint,\r\n            default_hint=f"Make sure you have a file called \'{filename}\' in your solution folder.",\r\n        )\r\n\r\n\r\ndef expect_sequence(\r\n    actual: str,\r\n    expected: list,\r\n    hint: str | None = None,\r\n) -> None:\r\n    """\r\n    Assert that the output matches an expected sequence of values.\r\n\r\n    Parses the actual output as space/newline-separated tokens and\r\n    compares them to the expected list.\r\n\r\n    Args:\r\n        actual: Output string from the student\'s program\r\n        expected: Expected list of values\r\n        hint: Optional hint on failure\r\n\r\n    Raises:\r\n        OutputMismatch: if the sequences don\'t match\r\n    """\r\n    # Parse actual output into tokens\r\n    actual_tokens = actual.strip().split()\r\n    expected_tokens = [str(v) for v in expected]\r\n\r\n    if actual_tokens == expected_tokens:\r\n        return\r\n\r\n    mismatch = OutputMismatch(" ".join(expected_tokens), " ".join(actual_tokens), hint=hint)\r\n    mismatch.default_hint = "Your output sequence doesn\'t match. Check the order and values!"\r\n    raise mismatch\r\n\r\n\r\n# \u2500\u2500 Internal helpers \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r\n\r\n\r\n# Variable names containing any of these never reach the student program.\r\n# Faculty run `grade dev` on untrusted code with GRADBOT_APP_TOKEN exported.\r\n_SECRET_NAME_PARTS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY", "PRIVATE_KEY")\r\n\r\n\r\ndef _child_env() -> dict[str, str]:\r\n    """Environment for the student program: no secrets, UTF-8 stdio, no bytecode files."""\r\n    env = {\r\n        name: value\r\n        for name, value in os.environ.items()\r\n        if not any(part in name.upper() for part in _SECRET_NAME_PARTS)\r\n    }\r\n    env["PYTHONIOENCODING"] = "utf-8"\r\n    env["PYTHONDONTWRITEBYTECODE"] = "1"\r\n    return env\r\n\r\n\r\ndef _as_text(data: str | bytes | None) -> str:\r\n    """Partial output from a timed-out process may arrive as bytes or str."""\r\n    if data is None:\r\n        return ""\r\n    if isinstance(data, bytes):\r\n        return data.decode("utf-8", errors="replace")\r\n    return data\r\n\r\n\r\ndef _truncate(s: str, max_len: int = 80) -> str:\r\n    """Truncate a string for display in error messages."""\r\n    s = repr(s)\r\n    if len(s) > max_len:\r\n        return s[: max_len - 3] + "..."\r\n    return s\r\n', "gradbot/compiler.py": `"""\r
+Language detection and compilation for GradBot.\r
+\r
+Supports Python, C, C++, and Java. Compilation errors are translated\r
+into short student-facing messages \u2014 raw compiler output is only shown with \`\`--verbose\`\`.\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import ast\r
+import os\r
+import re\r
+import subprocess\r
+import sys\r
+import traceback\r
+from dataclasses import dataclass, field\r
+from pathlib import Path\r
+\r
+from gradbot.errors import UserError\r
+from gradbot.sandbox import JAVA_RELEASE\r
+\r
+\r
+@dataclass(slots=True)\r
+class CompileResult:\r
+    """Result of compiling a student's solution."""\r
+\r
+    success: bool\r
+    language: str\r
+    binary_path: str | None = None        # path to the compiled binary / main script\r
+    error_output: str = ""                 # raw compiler error output\r
+    friendly_error: str = ""               # student-facing error message\r
+    source_files: list[str] = field(default_factory=list)\r
+\r
+\r
+# \u2500\u2500 File extension \u2192 language mapping \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r
+_EXTENSION_MAP: dict[str, str] = {\r
+    ".py": "python",\r
+    ".c": "c",\r
+    ".cpp": "cpp",\r
+    ".cc": "cpp",\r
+    ".cxx": "cpp",\r
+    ".java": "java",\r
+}\r
+\r
+# Priority order when multiple languages are found\r
+_LANGUAGE_PRIORITY = ["python", "c", "cpp", "java"]\r
+\r
+\r
+def detect_language(solution_dir: Path) -> str | None:\r
+    """\r
+    Detect the programming language from files in the solution directory.\r
+\r
+    Scans for source files and returns the most likely language.\r
+    If multiple languages are found, follows priority order.\r
+\r
+    Args:\r
+        solution_dir: Path to the directory containing the student's code\r
+\r
+    Returns:\r
+        Language string ("python", "c", "cpp", "java") or None\r
+    """\r
+    found_languages: set[str] = set()\r
+\r
+    for file in solution_dir.iterdir():\r
+        if file.is_file():\r
+            ext = file.suffix.lower()\r
+            if ext in _EXTENSION_MAP:\r
+                found_languages.add(_EXTENSION_MAP[ext])\r
+\r
+    if not found_languages:\r
+        return None\r
+\r
+    # Return highest priority language found\r
+    for lang in _LANGUAGE_PRIORITY:\r
+        if lang in found_languages:\r
+            return lang\r
+\r
+    return None\r
+\r
+\r
+def _find_source_files(solution_dir: Path, language: str) -> list[Path]:\r
+    """Find all source files for a given language in the solution directory."""\r
+    ext_map = {\r
+        "python": [".py"],\r
+        "c": [".c"],\r
+        "cpp": [".cpp", ".cc", ".cxx"],\r
+        "java": [".java"],\r
+    }\r
+    extensions = ext_map.get(language, [])\r
+    files: list[Path] = []\r
+    for ext in extensions:\r
+        files.extend(solution_dir.glob(f"*{ext}"))\r
+    return sorted(files)\r
+\r
+\r
+def _extract_friendly_error(raw_error: str, language: str) -> str:\r
+    """\r
+    Extract a student-facing error message from raw compiler output.\r
+\r
+    Tries to find the first error and its line number, then wraps it\r
+    in a short message.\r
+    """\r
+    if not raw_error.strip():\r
+        return "Something went wrong during compilation, but there's no error message."\r
+\r
+    lines = raw_error.strip().splitlines()\r
+\r
+    # Try to extract first error with line number\r
+    line_num = None\r
+    error_msg = None\r
+\r
+    if language in ("c", "cpp"):\r
+        # GCC/Clang format: file.c:12:5: error: ...\r
+        for line in lines:\r
+            match = re.match(r".*?:(\\d+):\\d*:?\\s*error:\\s*(.+)", line)\r
+            if match:\r
+                line_num = match.group(1)\r
+                error_msg = match.group(2).strip()\r
+                break\r
+    elif language == "java":\r
+        # javac format: file.java:12: error: ...\r
+        for line in lines:\r
+            match = re.match(r".*?:(\\d+):\\s*error:\\s*(.+)", line)\r
+            if match:\r
+                line_num = match.group(1)\r
+                error_msg = match.group(2).strip()\r
+                break\r
+    elif language == "python":\r
+        # Python syntax error: SyntaxError on line N\r
+        for line in lines:\r
+            match = re.search(r"line\\s+(\\d+)", line, re.IGNORECASE)\r
+            if match:\r
+                line_num = match.group(1)\r
+                # The actual error is typically the last line\r
+                error_msg = lines[-1].strip() if lines else None\r
+                break\r
+\r
+    if line_num and error_msg:\r
+        return (\r
+            f"Hmm, your code has an error on line {line_num}.\\n"\r
+            f"The compiler says: {error_msg}\\n"\r
+            f"Check that line and try again!"\r
+        )\r
+    elif line_num:\r
+        return (\r
+            f"Hmm, your code has an error on line {line_num}.\\n"\r
+            f"Check that line and try again!"\r
+        )\r
+    else:\r
+        # Fallback \u2014 just show a summary\r
+        first_line = lines[0] if lines else "Unknown error"\r
+        return (\r
+            f"Your code couldn't compile.\\n"\r
+            f"Here's a clue: {first_line}\\n"\r
+            f"Double-check your code for typos or missing brackets!"\r
+        )\r
+\r
+\r
+def compile_solution(\r
+    solution_dir: Path, language: str | None = None, for_docker: bool = False,\r
+) -> CompileResult:\r
+    """\r
+    Compile the student's solution.\r
+\r
+    Args:\r
+        solution_dir: Path to the directory containing the student's code\r
+        language: Override language detection (if None, auto-detect)\r
+        for_docker: Build for the sandbox images: link C/C++ statically (Linux\r
+            only) and compile Java for the image's JRE (\`\`--release\`\`)\r
+\r
+    Returns:\r
+        CompileResult with success status, binary path, and error info\r
+    """\r
+    solution_dir = Path(solution_dir).resolve()\r
+\r
+    if language is None:\r
+        language = detect_language(solution_dir)\r
+        if language is None:\r
+            return CompileResult(\r
+                success=False,\r
+                language="unknown",\r
+                friendly_error=(\r
+                    "GradBot couldn't find any code to check!\\n"\r
+                    "Make sure your solution file is in the current directory.\\n"\r
+                    "Supported file types: .py, .c, .cpp, .java"\r
+                ),\r
+            )\r
+\r
+    source_files = _find_source_files(solution_dir, language)\r
+    if not source_files:\r
+        return CompileResult(\r
+            success=False,\r
+            language=language,\r
+            friendly_error=(\r
+                f"GradBot found no {language} source files in this directory.\\n"\r
+                "Make sure your solution file is here and has the right extension."\r
+            ),\r
+        )\r
+\r
+    source_names = [f.name for f in source_files]\r
+\r
+    # \u2500\u2500 Dispatch to language-specific compilation \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r
+    if language == "python":\r
+        return _compile_python(solution_dir, source_files, source_names)\r
+    elif language == "c":\r
+        return _compile_c(solution_dir, source_files, source_names, for_docker)\r
+    elif language == "cpp":\r
+        return _compile_cpp(solution_dir, source_files, source_names, for_docker)\r
+    elif language == "java":\r
+        return _compile_java(solution_dir, source_files, source_names, for_docker)\r
+    else:\r
+        return CompileResult(\r
+            success=False,\r
+            language=language,\r
+            friendly_error=f"GradBot doesn't know how to compile {language} files yet.",\r
+        )\r
+\r
+\r
+# A folder with several .py files runs the first of these that exists.\r
+_PYTHON_ENTRY_NAMES = ("solution.py", "main.py")\r
+\r
+\r
+def _python_entry_point(source_files: list[Path]) -> Path | None:\r
+    """Pick the file to run: solution.py, main.py, the only file, or the only main guard."""\r
+    by_name = {f.name: f for f in source_files}\r
+    for name in _PYTHON_ENTRY_NAMES:\r
+        if name in by_name:\r
+            return by_name[name]\r
+    if len(source_files) == 1:\r
+        return source_files[0]\r
+    guarded = [f for f in source_files if _has_main_guard(f)]\r
+    if len(guarded) == 1:\r
+        return guarded[0]\r
+    return None\r
+\r
+\r
+def _has_main_guard(path: Path) -> bool:\r
+    """True if the file has a top-level \`\`if __name__ == "__main__":\`\`.\r
+\r
+    Parsed, not searched: a comment or string that mentions __main__ does not count.\r
+    """\r
+    try:\r
+        tree = ast.parse(path.read_bytes())\r
+    except (SyntaxError, ValueError):\r
+        return False\r
+    for node in tree.body:\r
+        test = node.test if isinstance(node, ast.If) else None\r
+        if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)):\r
+            continue\r
+        sides = (test.left, test.comparators[0])\r
+        if any(isinstance(n, ast.Name) and n.id == "__name__" for n in sides) and any(\r
+            isinstance(n, ast.Constant) and n.value == "__main__" for n in sides\r
+        ):\r
+            return True\r
+    return False\r
+\r
+\r
+def _compile_python(\r
+    solution_dir: Path, source_files: list[Path], source_names: list[str]\r
+) -> CompileResult:\r
+    """Syntax-check Python files with the built-in compile(). Writes nothing to disk."""\r
+    main_file = _python_entry_point(source_files)\r
+    if main_file is None:\r
+        return CompileResult(\r
+            success=False,\r
+            language="python",\r
+            friendly_error=(\r
+                f"GradBot found several Python files ({', '.join(source_names)}) "\r
+                "and doesn't know which one to run.\\n"\r
+                "Name the file to run solution.py (or main.py)."\r
+            ),\r
+            source_files=source_names,\r
+        )\r
+\r
+    errors = []\r
+    for src in source_files:\r
+        try:\r
+            compile(src.read_bytes(), src.name, "exec", dont_inherit=True)\r
+        except (SyntaxError, ValueError) as e:\r
+            # ValueError: null bytes in the source on Python < 3.12.\r
+            errors.append("".join(traceback.format_exception_only(type(e), e)).rstrip())\r
+\r
+    if errors:\r
+        raw = "\\n".join(errors)\r
+        return CompileResult(\r
+            success=False,\r
+            language="python",\r
+            error_output=raw,\r
+            friendly_error=_extract_friendly_error(raw, "python"),\r
+            source_files=source_names,\r
+        )\r
+\r
+    return CompileResult(\r
+        success=True,\r
+        language="python",\r
+        binary_path=str(main_file),\r
+        source_files=source_names,\r
+    )\r
+\r
+\r
+def _compile_c(\r
+    solution_dir: Path, source_files: list[Path], source_names: list[str], static: bool = False\r
+) -> CompileResult:\r
+    """Compile C files using gcc."""\r
+    output_binary = solution_dir / "solution"\r
+    if os.name == "nt":\r
+        output_binary = solution_dir / "solution.exe"\r
+\r
+    cmd = [\r
+        "gcc",\r
+        *[str(f) for f in source_files],\r
+        "-o", str(output_binary),\r
+        "-lm",\r
+        *(["-static"] if static else []),\r
+    ]\r
+\r
+    try:\r
+        result = subprocess.run(\r
+            cmd,\r
+            cwd=str(solution_dir),\r
+            capture_output=True,\r
+            text=True,\r
+            timeout=30,\r
+        )\r
+    except FileNotFoundError:\r
+        return CompileResult(\r
+            success=False,\r
+            language="c",\r
+            friendly_error=(\r
+                "GradBot couldn't find the C compiler (gcc).\\n"\r
+                "Ask your teacher to install GCC on this computer."\r
+            ),\r
+            source_files=source_names,\r
+        )\r
+    except subprocess.TimeoutExpired:\r
+        return CompileResult(\r
+            success=False,\r
+            language="c",\r
+            friendly_error="Compilation took too long \u2014 that shouldn't happen!",\r
+            source_files=source_names,\r
+        )\r
+\r
+    if result.returncode != 0:\r
+        raw = result.stderr\r
+        return CompileResult(\r
+            success=False,\r
+            language="c",\r
+            error_output=raw,\r
+            friendly_error=_extract_friendly_error(raw, "c"),\r
+            source_files=source_names,\r
+        )\r
+\r
+    return CompileResult(\r
+        success=True,\r
+        language="c",\r
+        binary_path=str(output_binary),\r
+        source_files=source_names,\r
+    )\r
+\r
+\r
+def _compile_cpp(\r
+    solution_dir: Path, source_files: list[Path], source_names: list[str], static: bool = False\r
+) -> CompileResult:\r
+    """Compile C++ files using g++."""\r
+    output_binary = solution_dir / "solution"\r
+    if os.name == "nt":\r
+        output_binary = solution_dir / "solution.exe"\r
+\r
+    cmd = [\r
+        "g++",\r
+        *[str(f) for f in source_files],\r
+        "-o", str(output_binary),\r
+        "-std=c++17",\r
+        *(["-static"] if static else []),\r
+    ]\r
+\r
+    try:\r
+        result = subprocess.run(\r
+            cmd,\r
+            cwd=str(solution_dir),\r
+            capture_output=True,\r
+            text=True,\r
+            timeout=30,\r
+        )\r
+    except FileNotFoundError:\r
+        return CompileResult(\r
+            success=False,\r
+            language="cpp",\r
+            friendly_error=(\r
+                "GradBot couldn't find the C++ compiler (g++).\\n"\r
+                "Ask your teacher to install G++ on this computer."\r
+            ),\r
+            source_files=source_names,\r
+        )\r
+    except subprocess.TimeoutExpired:\r
+        return CompileResult(\r
+            success=False,\r
+            language="cpp",\r
+            friendly_error="Compilation took too long \u2014 that shouldn't happen!",\r
+            source_files=source_names,\r
+        )\r
+\r
+    if result.returncode != 0:\r
+        raw = result.stderr\r
+        return CompileResult(\r
+            success=False,\r
+            language="cpp",\r
+            error_output=raw,\r
+            friendly_error=_extract_friendly_error(raw, "cpp"),\r
+            source_files=source_names,\r
+        )\r
+\r
+    return CompileResult(\r
+        success=True,\r
+        language="cpp",\r
+        binary_path=str(output_binary),\r
+        source_files=source_names,\r
+    )\r
+\r
+\r
+def _compile_java(\r
+    solution_dir: Path, source_files: list[Path], source_names: list[str], for_docker: bool = False\r
+) -> CompileResult:\r
+    """Compile Java files using javac; for Docker, for the image's JRE."""\r
+    release = ["--release", str(JAVA_RELEASE)] if for_docker else []\r
+    cmd = ["javac", *release, *[str(f) for f in source_files]]\r
+\r
+    try:\r
+        result = subprocess.run(\r
+            cmd,\r
+            cwd=str(solution_dir),\r
+            capture_output=True,\r
+            text=True,\r
+            timeout=30,\r
+        )\r
+    except FileNotFoundError:\r
+        return CompileResult(\r
+            success=False,\r
+            language="java",\r
+            friendly_error=(\r
+                "GradBot couldn't find the Java compiler (javac).\\n"\r
+                "Ask your teacher to install the JDK on this computer."\r
+            ),\r
+            source_files=source_names,\r
+        )\r
+    except subprocess.TimeoutExpired:\r
+        return CompileResult(\r
+            success=False,\r
+            language="java",\r
+            friendly_error="Compilation took too long \u2014 that shouldn't happen!",\r
+            source_files=source_names,\r
+        )\r
+\r
+    too_old = re.search(r"release version \\d+ not supported", result.stderr)\r
+    if result.returncode != 0 and for_docker and too_old:\r
+        # The grader's JDK is too old; the student's code never reached the compiler.\r
+        raise UserError(\r
+            f"Grading Java in the Docker sandbox needs JDK {JAVA_RELEASE} or newer on this "\r
+            f"machine: javac {' '.join(release)} failed with: {result.stderr.splitlines()[0]}"\r
+        )\r
+\r
+    if result.returncode != 0:\r
+        raw = result.stderr\r
+        return CompileResult(\r
+            success=False,\r
+            language="java",\r
+            error_output=raw,\r
+            friendly_error=_extract_friendly_error(raw, "java"),\r
+            source_files=source_names,\r
+        )\r
+\r
+    # Find the main class \u2014 look for a class with main method\r
+    main_class = _find_java_main_class(solution_dir, source_files)\r
+\r
+    return CompileResult(\r
+        success=True,\r
+        language="java",\r
+        binary_path=main_class,\r
+        source_files=source_names,\r
+    )\r
+\r
+\r
+def _find_java_main_class(solution_dir: Path, source_files: list[Path]) -> str | None:\r
+    """Find the Java class containing the main method."""\r
+    for src in source_files:\r
+        content = src.read_text(encoding="utf-8", errors="replace")\r
+        if re.search(r"public\\s+static\\s+void\\s+main\\s*\\(", content):\r
+            return src.stem  # Class name = filename without .java\r
+    # Fallback: use first file\r
+    if source_files:\r
+        return source_files[0].stem\r
+    return None\r
+\r
+\r
+_DISPLAY = {"python": "Python", "c": "C", "cpp": "C++", "java": "Java"}\r
+\r
+\r
+def _join(names: list[str]) -> str:\r
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]\r
+\r
+\r
+def restrict_languages(compile_result: CompileResult, allowed: list[str]) -> CompileResult:\r
+    """Turn a successful build in a language the problem doesn't accept into a failure."""\r
+    if not compile_result.success or compile_result.language in allowed:\r
+        return compile_result\r
+    found = _DISPLAY.get(compile_result.language, compile_result.language)\r
+    files = ", ".join(compile_result.source_files)\r
+    return CompileResult(\r
+        success=False,\r
+        language=compile_result.language,\r
+        friendly_error=(\r
+            f"This problem accepts {_join([_DISPLAY.get(a, a) for a in allowed])}. "\r
+            f"Your folder has {found} ({files})."\r
+        ),\r
+        source_files=compile_result.source_files,\r
+    )\r
+\r
+\r
+def get_run_command(compile_result: CompileResult) -> list[str]:\r
+    """\r
+    Get the command to run the compiled student solution.\r
+\r
+    Args:\r
+        compile_result: The result from compile_solution()\r
+\r
+    Returns:\r
+        Command as a list of strings suitable for subprocess.run()\r
+    """\r
+    if not compile_result.success or not compile_result.binary_path:\r
+        return []\r
+\r
+    lang = compile_result.language\r
+\r
+    if lang == "python":\r
+        # The interpreter running GradBot, not whatever \`python\` is on PATH:\r
+        # pipx installs, Homebrew and stock Ubuntu have no \`python\` at all.\r
+        return [sys.executable, compile_result.binary_path]\r
+    elif lang in ("c", "cpp"):\r
+        return [compile_result.binary_path]\r
+    elif lang == "java":\r
+        return ["java", compile_result.binary_path]\r
+    else:\r
+        return []\r
+`, "gradbot/errors.py": '# SPDX-License-Identifier: GPL-3.0-only\r\n"""Errors whose message is written for the person running the command."""\r\n\r\nfrom __future__ import annotations\r\n\r\n\r\nclass UserError(Exception):\r\n    """The CLI prints the message and exits 1. No traceback, no "bug in GradBot"."""\r\n', "gradbot/loader.py": `"""\r
+Dynamic check discovery and loading for GradBot.\r
+\r
+Reads \`\`suite.yaml\`\`, imports \`\`checks.py\`\` via importlib, discovers all\r
+functions decorated with \`\`@gradbot.check\`\`, builds the dependency DAG,\r
+and returns checks in topological order.\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import importlib.util\r
+import sys\r
+from collections import defaultdict, deque\r
+from collections.abc import Callable\r
+from dataclasses import dataclass, field\r
+from pathlib import Path\r
+\r
+import yaml\r
+\r
+from gradbot.errors import UserError\r
+\r
+# \u2500\u2500 @gradbot.check decorator \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r
+\r
+# Global registry populated during module import\r
+_registered_checks: list[CheckFunction] = []\r
+\r
+\r
+@dataclass\r
+class CheckFunction:\r
+    """A registered check function with its metadata."""\r
+\r
+    func: Callable                      # the actual test function\r
+    name: str                           # human-readable name\r
+    slug: str                           # machine identifier (function name)\r
+    depends_on: str | None = None       # slug of the dependency\r
+    points: int = 1                     # points awarded on pass\r
+    hint: str | None = None             # default hint on failure\r
+    order: int = 0                      # declaration order\r
+\r
+\r
+def check(\r
+    name: str,\r
+    depends_on: str | None = None,\r
+    points: int = 1,\r
+    hint: str | None = None,\r
+):\r
+    """\r
+    Decorator that registers a function as a GradBot check.\r
+\r
+    Args:\r
+        name: Human-readable name shown in results (e.g. "Basic case works")\r
+        depends_on: Name (slug) of another check that must pass first\r
+        points: Points awarded when this check passes\r
+        hint: Default hint to show on failure (can be overridden by CheckFailure.hint)\r
+\r
+    Usage::\r
+\r
+        @gradbot.check("Basic case works", points=1)\r
+        def test_basic():\r
+            result = gradbot.run(input="4\\\\n2 7 11 15\\\\n9\\\\n")\r
+            gradbot.expect_output(result.stdout.strip(), "0 1")\r
+\r
+        @gradbot.check("Handles negatives", depends_on="test_basic", points=1)\r
+        def test_negatives():\r
+            ...\r
+    """\r
+\r
+    def decorator(func: Callable) -> Callable:\r
+        cf = CheckFunction(\r
+            func=func,\r
+            name=name,\r
+            slug=func.__name__,\r
+            depends_on=depends_on,\r
+            points=points,\r
+            hint=hint,\r
+            order=len(_registered_checks),\r
+        )\r
+        _registered_checks.append(cf)\r
+        # Attach metadata to the function for introspection\r
+        func._gradbot_check = cf  # type: ignore[attr-defined]\r
+        return func\r
+\r
+    return decorator\r
+\r
+\r
+# \u2500\u2500 Suite config loading \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r
+\r
+\r
+LANGUAGES = ("python", "c", "cpp", "java")\r
+LANGUAGE_NAMES = {"python": "Python", "c": "C", "cpp": "C++", "java": "Java"}\r
+DEFAULT_TIME_LIMIT = 5.0\r
+\r
+\r
+@dataclass\r
+class SuiteConfig:\r
+    """Parsed suite.yaml configuration."""\r
+\r
+    name: str = "Unnamed Problem"\r
+    topic: str = "General"\r
+    languages: list[str] = field(default_factory=lambda: list(LANGUAGES))\r
+    time_limit: float = DEFAULT_TIME_LIMIT  # default timeout for gradbot.run()\r
+    total_points: int = 0          # 0: not stated; dev warns if it disagrees with the checks\r
+    general_hint: str = ""         # shown when a run misses marks\r
+    raw: dict = field(default_factory=dict)  # the raw yaml dict\r
+\r
+\r
+def load_suite_config(suite_dir: Path) -> SuiteConfig:\r
+    """\r
+    Load and parse \`\`suite.yaml\`\` from the given directory.\r
+\r
+    Args:\r
+        suite_dir: Path to the problem suite directory\r
+\r
+    Returns:\r
+        Parsed SuiteConfig\r
+\r
+    Raises:\r
+        LoadError: if suite.yaml is missing, is not valid YAML, or has the wrong shape\r
+    """\r
+    yaml_path = Path(suite_dir) / "suite.yaml"\r
+    if not yaml_path.is_file():\r
+        raise LoadError(f"Missing suite.yaml in {suite_dir}")\r
+\r
+    try:\r
+        raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}\r
+    except (yaml.YAMLError, UnicodeDecodeError) as e:\r
+        raise LoadError(f"suite.yaml in {suite_dir} is not valid YAML:\\n  {e}") from e\r
+    if not isinstance(raw, dict):\r
+        raise LoadError(f"suite.yaml in {suite_dir} must be a mapping of keys, not a {type(raw).__name__}")\r
+\r
+    problem = _section(raw, "problem", suite_dir)\r
+    scoring = _section(raw, "scoring", suite_dir)\r
+    hints = _section(raw, "hints", suite_dir)\r
+\r
+    languages = problem.get("languages", list(LANGUAGES))\r
+    if not isinstance(languages, list) or not languages:\r
+        raise LoadError(f"problem.languages in suite.yaml ({suite_dir}) must be a list, such as [python, c]")\r
+    unknown = [str(lang) for lang in languages if lang not in LANGUAGES]\r
+    if unknown:\r
+        raise LoadError(\r
+            f"problem.languages in suite.yaml ({suite_dir}) lists {', '.join(unknown)}. "\r
+            f"GradBot supports {', '.join(LANGUAGES)}."\r
+        )\r
+\r
+    time_limit = problem.get("time_limit", DEFAULT_TIME_LIMIT)\r
+    if isinstance(time_limit, bool) or not isinstance(time_limit, (int, float)) or time_limit <= 0:\r
+        raise LoadError(f"problem.time_limit in suite.yaml ({suite_dir}) must be a number of seconds above 0")\r
+\r
+    total_points = scoring.get("total_points", 0)\r
+    if isinstance(total_points, bool) or not isinstance(total_points, int) or total_points < 0:\r
+        raise LoadError(f"scoring.total_points in suite.yaml ({suite_dir}) must be a whole number >= 0")\r
+\r
+    return SuiteConfig(\r
+        name=str(problem.get("name", "Unnamed Problem")),\r
+        topic=str(problem.get("topic", "General")),\r
+        languages=list(languages),\r
+        time_limit=float(time_limit),\r
+        total_points=total_points,\r
+        general_hint=str(hints.get("general") or ""),\r
+        raw=raw,\r
+    )\r
+\r
+\r
+def _section(raw: dict, key: str, suite_dir: Path) -> dict:\r
+    """A top-level suite.yaml section. Missing or empty means defaults."""\r
+    value = raw.get(key)\r
+    if value is None:\r
+        return {}\r
+    if not isinstance(value, dict):\r
+        raise LoadError(f"'{key}' in suite.yaml ({suite_dir}) must be a mapping of keys")\r
+    return value\r
+\r
+\r
+# \u2500\u2500 Check loading and DAG construction \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r
+\r
+\r
+class LoadError(UserError):\r
+    """Raised when check loading or DAG construction fails."""\r
+    pass\r
+\r
+\r
+def load_checks(\r
+    suite_dir: Path,\r
+    checks_filename: str = "checks.py",\r
+) -> tuple[SuiteConfig, list[CheckFunction]]:\r
+    """\r
+    Load checks from a problem suite directory.\r
+\r
+    1. Reads suite.yaml\r
+    2. Imports checks_filename (default checks.py) using importlib\r
+    3. Collects all @gradbot.check-decorated functions\r
+    4. Builds dependency DAG and validates it\r
+    5. Returns checks in topological order\r
+\r
+    Args:\r
+        suite_dir: Path to the problem suite directory\r
+        checks_filename: Check module filename inside suite_dir\r
+\r
+    Returns:\r
+        Tuple of (SuiteConfig, list of CheckFunction in execution order)\r
+\r
+    Raises:\r
+        LoadError: if the checks file can't be imported or the DAG is invalid\r
+    """\r
+    suite_dir = Path(suite_dir).resolve()\r
+\r
+    # Load config\r
+    config = load_suite_config(suite_dir)\r
+\r
+    checks_path = suite_dir / checks_filename\r
+    if not checks_path.exists():\r
+        raise LoadError(f"Missing {checks_filename} in {suite_dir}")\r
+\r
+    checks = _import_checks_module(checks_path)\r
+\r
+    if not checks:\r
+        raise LoadError(\r
+            f"No checks found in {checks_path}.\\n"\r
+            f"Make sure your {checks_filename} has functions decorated with @gradbot.check()"\r
+        )\r
+\r
+    # Validate and sort\r
+    ordered = _topological_sort(checks)\r
+\r
+    return config, ordered\r
+\r
+\r
+def guard_student_suite(suite_dir: Path) -> None:\r
+    """Refuse a student-facing suite that still contains hidden checks."""\r
+    hidden = Path(suite_dir) / "checks_hidden.py"\r
+    if hidden.is_file():\r
+        raise LoadError(f"checks_hidden.py must not be shipped in {suite_dir}")\r
+    return None\r
+\r
+\r
+_PUBLIC_BUNDLE_NAMES = ("suite.yaml", "statement.md", "checks.py")\r
+\r
+\r
+def public_bundle_files(suite_dir: Path) -> list[Path]:\r
+    """Existing public suite files. Never includes hidden checks or solutions."""\r
+    suite_dir = Path(suite_dir)\r
+    return [\r
+        suite_dir / name\r
+        for name in _PUBLIC_BUNDLE_NAMES\r
+        if (suite_dir / name).is_file()\r
+    ]\r
+\r
+\r
+def _import_checks_module(checks_path: Path) -> list[CheckFunction]:\r
+    """\r
+    Import checks.py as a module and extract registered checks.\r
+\r
+    Uses importlib to avoid exec() and ensure proper module semantics.\r
+    """\r
+    # Clear the global registry before importing\r
+    _registered_checks.clear()\r
+\r
+    # Create a unique module name to avoid conflicts\r
+    module_name = f"_gradbot_checks_{id(checks_path)}"\r
+\r
+    spec = importlib.util.spec_from_file_location(module_name, str(checks_path))\r
+    if spec is None or spec.loader is None:\r
+        raise LoadError(f"Could not create module spec for {checks_path}")\r
+\r
+    module = importlib.util.module_from_spec(spec)\r
+\r
+    # Make sure 'gradbot' is importable within the checks module\r
+    # (it should be, since we're running from an installed package)\r
+    old_path = sys.path.copy()\r
+    old_dont_write = sys.dont_write_bytecode\r
+    # No __pycache__ next to checks.py: the suite may be a git clone or a\r
+    # faculty folder that gets published file by file.\r
+    sys.dont_write_bytecode = True\r
+    try:\r
+        spec.loader.exec_module(module)\r
+    except Exception as e:\r
+        raise LoadError(\r
+            f"Error importing {checks_path.name}:\\n  {type(e).__name__}: {e}\\n"\r
+            "Make sure the checks file is valid Python with correct gradbot imports."\r
+        ) from e\r
+    finally:\r
+        sys.path = old_path\r
+        sys.dont_write_bytecode = old_dont_write\r
+\r
+    # Copy and clear the registry\r
+    checks = list(_registered_checks)\r
+    _registered_checks.clear()\r
+\r
+    return checks\r
+\r
+\r
+def _topological_sort(checks: list[CheckFunction]) -> list[CheckFunction]:\r
+    """\r
+    Sort checks in topological order (dependencies first).\r
+\r
+    Uses Kahn's algorithm. Validates that:\r
+    - All depends_on references point to existing checks\r
+    - There are no cycles\r
+\r
+    Returns:\r
+        Checks in execution order (dependencies before dependents)\r
+\r
+    Raises:\r
+        LoadError: on invalid references or cycles\r
+    """\r
+    by_slug: dict[str, CheckFunction] = {}\r
+    for c in checks:\r
+        if c.slug in by_slug:\r
+            raise LoadError(\r
+                f"Two checks are both named '{c.slug}'. "\r
+                "Give each @gradbot.check function its own name."\r
+            )\r
+        if not isinstance(c.points, int) or isinstance(c.points, bool) or c.points < 0:\r
+            raise LoadError(f"Check '{c.slug}' has points={c.points!r}; points must be a whole number >= 0.")\r
+        by_slug[c.slug] = c\r
+\r
+    # Validate dependencies\r
+    for c in checks:\r
+        if c.depends_on is not None and c.depends_on not in by_slug:\r
+            raise LoadError(\r
+                f"Check '{c.slug}' depends on '{c.depends_on}', "\r
+                f"but no check with that name exists.\\n"\r
+                f"Available checks: {', '.join(by_slug.keys())}"\r
+            )\r
+\r
+    # Build adjacency list and in-degree count\r
+    # parent \u2192 list of children\r
+    graph: dict[str, list[str]] = defaultdict(list)\r
+    in_degree: dict[str, int] = {c.slug: 0 for c in checks}\r
+\r
+    for c in checks:\r
+        if c.depends_on is not None:\r
+            graph[c.depends_on].append(c.slug)\r
+            in_degree[c.slug] += 1\r
+\r
+    # Kahn's algorithm\r
+    # Start with all checks that have no dependencies, ordered by declaration\r
+    queue = deque(\r
+        sorted(\r
+            [slug for slug, deg in in_degree.items() if deg == 0],\r
+            key=lambda s: by_slug[s].order,\r
+        )\r
+    )\r
+    ordered: list[CheckFunction] = []\r
+\r
+    while queue:\r
+        slug = queue.popleft()\r
+        ordered.append(by_slug[slug])\r
+        for child_slug in sorted(graph[slug], key=lambda s: by_slug[s].order):\r
+            in_degree[child_slug] -= 1\r
+            if in_degree[child_slug] == 0:\r
+                queue.append(child_slug)\r
+\r
+    if len(ordered) != len(checks):\r
+        # Find the cycle\r
+        remaining = {c.slug for c in checks} - {c.slug for c in ordered}\r
+        raise LoadError(\r
+            f"Circular dependency detected among checks: {', '.join(remaining)}\\n"\r
+            "Check the 'depends_on' values in your @gradbot.check() decorators."\r
+        )\r
+\r
+    return ordered\r
+`, "gradbot/result.py": '"""\r\nResult dataclasses for GradBot.\r\n\r\nEvery check produces a CheckResult; every suite run produces a SuiteResult.\r\nThese are the core data types that flow through the entire system:\r\n    runner.py \u2192 result.py \u2192 reporter.py\r\n"""\r\n\r\nfrom __future__ import annotations\r\n\r\nimport json\r\nfrom dataclasses import asdict, dataclass, field\r\nfrom datetime import datetime, timezone\r\nfrom pathlib import Path\r\nfrom typing import Literal\r\n\r\nMode = Literal["practice", "submit"]\r\nStatus = Literal["pass", "fail", "skip", "error"]\r\n\r\n\r\n@dataclass(slots=True)\r\nclass CheckResult:\r\n    """Result of a single check execution."""\r\n\r\n    name: str                                          # human-readable check name\r\n    slug: str                                          # machine identifier (function name)\r\n    status: Status                                     # outcome\r\n    description: str                                   # what was being tested\r\n    hint: str | None = None                            # student-facing hint on failure\r\n    log: list[str] = field(default_factory=list)        # internal detail (--verbose only)\r\n    cause: str | None = None                           # underlying exception or mismatch\r\n    duration_ms: int = 0                               # execution time in milliseconds\r\n    points: int = 1                                    # how many points this check is worth\r\n\r\n    @property\r\n    def passed(self) -> bool:\r\n        return self.status == "pass"\r\n\r\n\r\n@dataclass(slots=True)\r\nclass SuiteResult:\r\n    """Aggregate result for an entire problem suite."""\r\n\r\n    problem: str                                       # e.g. "Two Sum"\r\n    topic: str                                         # e.g. "Arrays & Strings"\r\n    mode: Mode                                         # practice shows details, submit hides\r\n    checks: list[CheckResult] = field(default_factory=list)\r\n    general_hint: str | None = None                    # problem-wide hint from suite.yaml\r\n    timestamp: str = field(\r\n        default_factory=lambda: datetime.now(timezone.utc).isoformat()\r\n    )\r\n\r\n    # \u2500\u2500 Computed properties \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r\n\r\n    @property\r\n    def total_points(self) -> int:\r\n        """Total possible points across all checks."""\r\n        return sum(c.points for c in self.checks)\r\n\r\n    @property\r\n    def passed_points(self) -> int:\r\n        """Points earned (only from passed checks)."""\r\n        return sum(c.points for c in self.checks if c.passed)\r\n\r\n    @property\r\n    def total(self) -> int:\r\n        """Total number of checks."""\r\n        return len(self.checks)\r\n\r\n    @property\r\n    def passed(self) -> int:\r\n        """Number of passed checks."""\r\n        return sum(1 for c in self.checks if c.passed)\r\n\r\n    @property\r\n    def score(self) -> float:\r\n        """Score as a fraction from 0.0 to 1.0."""\r\n        if self.total_points == 0:\r\n            return 0.0\r\n        return self.passed_points / self.total_points\r\n\r\n    # \u2500\u2500 Serialization \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r\n\r\n    def to_dict(self) -> dict:\r\n        """Convert to a JSON-serializable dictionary."""\r\n        return {\r\n            "problem": self.problem,\r\n            "topic": self.topic,\r\n            "mode": self.mode,\r\n            "score": round(self.score, 4),\r\n            "total_points": self.total_points,\r\n            "passed_points": self.passed_points,\r\n            "total_checks": self.total,\r\n            "passed_checks": self.passed,\r\n            "general_hint": self.general_hint,\r\n            "timestamp": self.timestamp,\r\n            "checks": [asdict(c) for c in self.checks],\r\n        }\r\n\r\n    def to_json(self) -> str:\r\n        """Serialize to a JSON string."""\r\n        return json.dumps(self.to_dict(), indent=2, ensure_ascii=False)\r\n\r\n    def to_file(self, path: Path) -> None:\r\n        """Save JSON results to a file."""\r\n        path = Path(path)\r\n        path.parent.mkdir(parents=True, exist_ok=True)\r\n        path.write_text(self.to_json(), encoding="utf-8")\r\n', "gradbot/runner.py": `"""\r
+Check runner for GradBot.\r
+\r
+Executes checks in dependency order, handles isolation (temp dir per check),\r
+catches all exceptions, and produces a SuiteResult.\r
+"""\r
+\r
+from __future__ import annotations\r
+\r
+import tempfile\r
+import time\r
+import traceback\r
+from pathlib import Path\r
+\r
+from gradbot import api\r
+from gradbot.compiler import CompileResult, get_run_command, restrict_languages\r
+from gradbot.loader import CheckFunction, SuiteConfig\r
+from gradbot.result import CheckResult, Mode, SuiteResult\r
+from gradbot.sandbox import IMAGES, container_command\r
+from gradbot.workspace import copy_solution\r
+\r
+\r
+def run_suite(\r
+    config: SuiteConfig,\r
+    checks: list[CheckFunction],\r
+    solution_dir: Path,\r
+    compile_result: CompileResult,\r
+    mode: Mode,\r
+    sandbox: str | None = None,\r
+    default_timeout: float | None = None,\r
+) -> SuiteResult:\r
+    """\r
+    Execute all checks in dependency order and return a SuiteResult.\r
+\r
+    Rules:\r
+    - If compilation failed, ALL checks are skipped\r
+    - Checks run in topological order (from loader)\r
+    - If a check's dependency failed/skipped/errored, the check is SKIPPED\r
+    - Each check runs with a fresh copy of the student files in a temp dir\r
+    - ALL exceptions are caught \u2014 the CLI never crashes from a bad check\r
+\r
+    Args:\r
+        config: The parsed suite.yaml configuration\r
+        checks: Checks in topological (execution) order\r
+        solution_dir: Path to the student's solution directory\r
+        compile_result: Result of compiling the student's code\r
+        mode: "practice" or "submit"\r
+\r
+    Returns:\r
+        SuiteResult with all check outcomes\r
+    """\r
+    results: list[CheckResult] = []\r
+    # Track status by slug for dependency resolution\r
+    status_map: dict[str, str] = {}\r
+    compile_result = restrict_languages(compile_result, config.languages)\r
+    timeout = default_timeout or config.time_limit\r
+    general_hint = config.general_hint or None\r
+\r
+    # \u2500\u2500 If compilation failed, skip everything \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r
+    if not compile_result.success:\r
+        for check in checks:\r
+            results.append(CheckResult(\r
+                name=check.name,\r
+                slug=check.slug,\r
+                status="skip",\r
+                description="Skipped \u2014 your code needs to compile first",\r
+                hint=compile_result.friendly_error or None,\r
+                points=check.points,\r
+            ))\r
+            status_map[check.slug] = "skip"\r
+\r
+        return SuiteResult(\r
+            problem=config.name,\r
+            topic=config.topic,\r
+            mode=mode,\r
+            checks=results,\r
+            general_hint=general_hint,\r
+        )\r
+\r
+    # \u2500\u2500 Build the run command \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r
+    run_command = get_run_command(compile_result)\r
+\r
+    # \u2500\u2500 Execute each check \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\r
+    for check in checks:\r
+        # Check if dependency passed\r
+        if check.depends_on is not None:\r
+            dep_status = status_map.get(check.depends_on)\r
+            if dep_status != "pass":\r
+                result = CheckResult(\r
+                    name=check.name,\r
+                    slug=check.slug,\r
+                    status="skip",\r
+                    description=f"Skipped \u2014 depends on '{check.depends_on}' which didn't pass",\r
+                    hint="Fix the earlier check first, then this one will run!",\r
+                    points=check.points,\r
+                )\r
+                results.append(result)\r
+                status_map[check.slug] = "skip"\r
+                continue\r
+\r
+        # Run the check in isolation\r
+        result = _run_single_check(\r
+            check, solution_dir, run_command, compile_result, sandbox=sandbox, timeout=timeout,\r
+        )\r
+        results.append(result)\r
+        status_map[check.slug] = result.status\r
+\r
+    return SuiteResult(\r
+        problem=config.name,\r
+        topic=config.topic,\r
+        mode=mode,\r
+        checks=results,\r
+        general_hint=general_hint,\r
+    )\r
+\r
+\r
+def _time_limit_hint(limit: float, check_hint: str | None) -> str:\r
+    """Hint for a check that failed after its program was stopped at the time limit."""\r
+    advice = check_hint or "Look for a loop that never ends, or a step that is too slow."\r
+    return f"Your program was stopped at the {limit:g}-second time limit. {advice}"\r
+\r
+\r
+def _run_single_check(\r
+    check: CheckFunction,\r
+    solution_dir: Path,\r
+    run_command: list[str],\r
+    compile_result: CompileResult,\r
+    sandbox: str | None = None,\r
+    timeout: float | None = None,\r
+) -> CheckResult:\r
+    """\r
+    Run a single check function in an isolated temp directory.\r
+\r
+    Catches ALL exceptions and converts them to CheckResult.\r
+    Never raises \u2014 always returns a result.\r
+    """\r
+    start_time = time.perf_counter_ns()\r
+    log_lines: list[str] = []\r
+\r
+    try:\r
+        # Create isolated working directory\r
+        with tempfile.TemporaryDirectory(prefix="gradbot_") as temp_dir:\r
+            work_dir = Path(temp_dir)\r
+\r
+            # Copy student's files into the temp dir\r
+            _copy_solution_files(solution_dir, work_dir, compile_result)\r
+\r
+            # Adjust run command for the temp directory\r
+            adjusted_cmd = _adjust_command_for_workdir(\r
+                run_command, solution_dir, work_dir, compile_result\r
+            )\r
+\r
+            image = None\r
+            if sandbox == "docker" and adjusted_cmd:\r
+                # Inside the container the files are at /work, not at the host path.\r
+                adjusted_cmd = container_command(\r
+                    compile_result.language, Path(adjusted_cmd[-1]).name,\r
+                )\r
+                image = IMAGES[compile_result.language]\r
+\r
+            # Set up the API context so run(), expect_output(), etc. work\r
+            api.set_context(\r
+                solution_dir=solution_dir,\r
+                run_command=adjusted_cmd,\r
+                work_dir=work_dir,\r
+                sandbox=sandbox,\r
+                default_timeout=timeout,\r
+                image=image,\r
+            )\r
+\r
+            try:\r
+                # Execute the check function\r
+                check.func()\r
+\r
+                # If we get here, the check passed\r
+                elapsed_ms = (time.perf_counter_ns() - start_time) // 1_000_000\r
+                return CheckResult(\r
+                    name=check.name,\r
+                    slug=check.slug,\r
+                    status="pass",\r
+                    description=check.name,\r
+                    duration_ms=elapsed_ms,\r
+                    points=check.points,\r
+                    log=log_lines,\r
+                )\r
+\r
+            except api.CheckFailure as e:\r
+                elapsed_ms = (time.perf_counter_ns() - start_time) // 1_000_000\r
+                # The hint passed to the failing call, then the check's own\r
+                # hint, then the generic one for that kind of failure.\r
+                hint = e.hint or check.hint or e.default_hint or "Try reviewing your approach!"\r
+                cause = str(e)\r
+                limit = api.timed_out_after()\r
+                if limit is not None:\r
+                    # An output mismatch after a timeout is really a timeout.\r
+                    cause = f"Timed out after {limit:g} s. {cause}"\r
+                    if not e.hint:\r
+                        hint = _time_limit_hint(limit, check.hint)\r
+\r
+                log_lines.append(f"CheckFailure: {e}")\r
+                if hasattr(e, "expected") and e.expected is not None:\r
+                    log_lines.append(f"  Expected: {e.expected!r}")\r
+                if hasattr(e, "actual") and e.actual is not None:\r
+                    log_lines.append(f"  Actual:   {e.actual!r}")\r
+\r
+                return CheckResult(\r
+                    name=check.name,\r
+                    slug=check.slug,\r
+                    status="fail",\r
+                    description=check.name,\r
+                    hint=hint,\r
+                    cause=cause,\r
+                    duration_ms=elapsed_ms,\r
+                    points=check.points,\r
+                    log=log_lines,\r
+                )\r
+\r
+            except AssertionError as e:\r
+                # Support plain assert statements in checks\r
+                elapsed_ms = (time.perf_counter_ns() - start_time) // 1_000_000\r
+                # The assert message can contain the expected answer, so it\r
+                # goes to cause (faculty only), never to the hint.\r
+                hint = check.hint or "One of the assertions in this check failed."\r
+                cause = str(e) or "Assertion failed"\r
+                limit = api.timed_out_after()\r
+                if limit is not None:\r
+                    cause = f"Timed out after {limit:g} s. {cause}"\r
+                    hint = _time_limit_hint(limit, check.hint)\r
+                log_lines.append(f"AssertionError: {e}")\r
+\r
+                return CheckResult(\r
+                    name=check.name,\r
+                    slug=check.slug,\r
+                    status="fail",\r
+                    description=check.name,\r
+                    hint=hint,\r
+                    cause=cause,\r
+                    duration_ms=elapsed_ms,\r
+                    points=check.points,\r
+                    log=log_lines,\r
+                )\r
+\r
+            except Exception as e:\r
+                # Unexpected error in the check itself\r
+                elapsed_ms = (time.perf_counter_ns() - start_time) // 1_000_000\r
+                tb = traceback.format_exc()\r
+                log_lines.append(f"Unexpected error: {type(e).__name__}: {e}")\r
+                log_lines.append(tb)\r
+\r
+                return CheckResult(\r
+                    name=check.name,\r
+                    slug=check.slug,\r
+                    status="error",\r
+                    description=check.name,\r
+                    hint="Something unexpected went wrong with this check. Ask your teacher for help!",\r
+                    cause=f"{type(e).__name__}: {e}",\r
+                    duration_ms=elapsed_ms,\r
+                    points=check.points,\r
+                    log=log_lines,\r
+                )\r
+            finally:\r
+                api.clear_context()\r
+\r
+    except Exception as e:\r
+        # Even the temp dir setup failed\r
+        elapsed_ms = (time.perf_counter_ns() - start_time) // 1_000_000\r
+        return CheckResult(\r
+            name=check.name,\r
+            slug=check.slug,\r
+            status="error",\r
+            description=check.name,\r
+            hint="GradBot had trouble setting up this check. Ask your teacher for help!",\r
+            cause=f"Setup error: {type(e).__name__}: {e}",\r
+            duration_ms=elapsed_ms,\r
+            points=check.points,\r
+        )\r
+\r
+\r
+def _copy_solution_files(\r
+    solution_dir: Path, work_dir: Path, compile_result: CompileResult\r
+) -> None:\r
+    """Copy the student's files (and any build output beside them) into the work dir."""\r
+    copy_solution(solution_dir, work_dir)\r
+\r
+\r
+def _adjust_command_for_workdir(\r
+    run_command: list[str],\r
+    original_dir: Path,\r
+    work_dir: Path,\r
+    compile_result: CompileResult,\r
+) -> list[str]:\r
+    """\r
+    Adjust the run command to work in the new temp directory.\r
+\r
+    For compiled languages, the binary path needs to point to the copy\r
+    in the work dir. For interpreted languages, the script path changes.\r
+    """\r
+    if not run_command:\r
+        return []\r
+\r
+    adjusted = list(run_command)\r
+    lang = compile_result.language\r
+\r
+    if lang == "python":\r
+        # Replace the script path to point to the work dir\r
+        if len(adjusted) >= 2:\r
+            original_script = Path(adjusted[1])\r
+            adjusted[1] = str(work_dir / original_script.name)\r
+    elif lang in ("c", "cpp"):\r
+        # The binary was copied to work_dir\r
+        if adjusted:\r
+            original_binary = Path(adjusted[0])\r
+            adjusted[0] = str(work_dir / original_binary.name)\r
+    elif lang == "java":\r
+        # Java runs by class name, but needs the work_dir as classpath\r
+        if len(adjusted) >= 2:\r
+            # java -cp work_dir ClassName\r
+            adjusted = ["java", "-cp", str(work_dir), adjusted[-1]]\r
+\r
+    return adjusted\r
+`, "gradbot/sandbox.py": '"""Run a student program in Docker: no network, one mount, resource limits.\r\n\r\nUsed by the grader workflow (``--sandbox docker``). The work directory is\r\nmounted at ``/work`` and the command uses container paths, never host paths.\r\nC and C++ are linked statically in this mode, so the binary does not depend\r\non the host\'s glibc matching the image\'s. Java is compiled with\r\n``--release JAVA_RELEASE``, so a newer host JDK still writes class files the\r\nimage\'s JRE can load.\r\n"""\r\n\r\nfrom __future__ import annotations\r\n\r\nimport logging\r\nimport os\r\nimport subprocess\r\nfrom pathlib import Path\r\n\r\nfrom gradbot.errors import UserError\r\n\r\nlogger = logging.getLogger("gradbot.sandbox")\r\n\r\nCONTAINER_WORKDIR = "/work"\r\n\r\n# The Java image\'s JRE version. Docker-mode Java is compiled for it.\r\nJAVA_RELEASE = 21\r\n\r\nIMAGES = {\r\n    "python": "python:3.12-slim",\r\n    "c": "debian:bookworm-slim",\r\n    "cpp": "debian:bookworm-slim",\r\n    "java": f"eclipse-temurin:{JAVA_RELEASE}-jre",\r\n}\r\n\r\n# Per container. Generous for DSA solutions; a fork bomb or a runaway\r\n# allocation stops here instead of taking down the runner.\r\n_LIMITS = ["--memory", "512m", "--pids-limit", "256", "--cpus", "1"]\r\n\r\n\r\ndef container_command(language: str, entry: str) -> list[str]:\r\n    """The command inside the container for an entry file (or Java class) in /work."""\r\n    if language == "python":\r\n        return ["python", f"{CONTAINER_WORKDIR}/{entry}"]\r\n    if language in ("c", "cpp"):\r\n        return [f"{CONTAINER_WORKDIR}/{entry}"]\r\n    if language == "java":\r\n        return ["java", "-cp", CONTAINER_WORKDIR, entry]\r\n    raise ValueError(f"no sandbox command for {language}")\r\n\r\n\r\ndef container_argv(\r\n    work_dir: Path,\r\n    command: list[str],\r\n    image: str = IMAGES["python"],\r\n    name: str | None = None,\r\n) -> list[str]:\r\n    """Argv for ``docker run`` of ``command`` with only ``work_dir`` mounted at ``/work``."""\r\n    host = Path(work_dir).resolve()\r\n    argv = [\r\n        "docker",\r\n        "run",\r\n        "--rm",\r\n        "-i",  # forward stdin: the program reads its input from it\r\n        "--network",\r\n        "none",\r\n        *_LIMITS,\r\n        "--security-opt",\r\n        "no-new-privileges",\r\n        "-e",\r\n        "PYTHONIOENCODING=utf-8",\r\n        "-e",\r\n        "PYTHONDONTWRITEBYTECODE=1",\r\n        "-v",\r\n        f"{host}:{CONTAINER_WORKDIR}",\r\n        "-w",\r\n        CONTAINER_WORKDIR,\r\n    ]\r\n    if name:\r\n        argv += ["--name", name]\r\n    if hasattr(os, "getuid"):\r\n        # Not root inside the container, and files it writes stay deletable.\r\n        argv += ["--user", f"{os.getuid()}:{os.getgid()}"]\r\n    return [*argv, image, *command]\r\n\r\n\r\ndef kill(name: str) -> None:\r\n    """Stop a container whose ``docker run`` client timed out. Best effort."""\r\n    try:\r\n        subprocess.run(["docker", "kill", name], capture_output=True, timeout=30)\r\n    except (OSError, subprocess.TimeoutExpired) as exc:\r\n        logger.warning("could not kill container %s: %s", name, exc)\r\n\r\n\r\ndef ensure_image(image: str) -> None:\r\n    """Pull ``image`` now, so the download never counts against a check\'s timeout."""\r\n    try:\r\n        present = subprocess.run(\r\n            ["docker", "image", "inspect", image], capture_output=True, timeout=60,\r\n        ).returncode == 0\r\n        if present:\r\n            return\r\n        pulled = subprocess.run(\r\n            ["docker", "pull", image], capture_output=True, text=True, timeout=900,\r\n        )\r\n    except FileNotFoundError:\r\n        raise UserError("--sandbox docker needs Docker, and the docker command was not found.") from None\r\n    except subprocess.TimeoutExpired:\r\n        raise UserError(f"Timed out pulling the Docker image {image}.") from None\r\n    if pulled.returncode != 0:\r\n        raise UserError(f"Couldn\'t pull the Docker image {image}: {pulled.stderr.strip()[:300]}")\r\n', "gradbot/visibility.py": '"""Student vs faculty views of a suite result.\r\n\r\nFaculty gets the full dict. Students get the same summary, but each check\r\nkeeps only the fields safe to post: expected output lives in cause and log.\r\n"""\r\n\r\nfrom __future__ import annotations\r\n\r\nfrom gradbot.result import SuiteResult\r\n\r\n_STUDENT_CHECK_KEYS = (\r\n    "name",\r\n    "slug",\r\n    "status",\r\n    "description",\r\n    "hint",\r\n    "points",\r\n    "duration_ms",\r\n)\r\n\r\n\r\ndef faculty_payload(result: SuiteResult) -> dict:\r\n    """Full suite dict, including cause and log."""\r\n    return result.to_dict()\r\n\r\n\r\ndef student_payload(result: SuiteResult) -> dict:\r\n    """Suite dict with cause and log stripped from every check."""\r\n    payload = result.to_dict()\r\n    payload["checks"] = [\r\n        {key: check[key] for key in _STUDENT_CHECK_KEYS}\r\n        for check in payload["checks"]\r\n    ]\r\n    return payload\r\n', "gradbot/workspace.py": '"""\r\nWorkspace utilities for GradBot.\r\n\r\nCopy a student\'s folder without dotfiles or bytecode, and stage a private\r\ncopy that compilers may write into.\r\n"""\r\n\r\nfrom __future__ import annotations\r\n\r\nimport shutil\r\nimport tempfile\r\nfrom contextlib import contextmanager\r\nfrom pathlib import Path\r\n\r\n\r\ndef copy_solution(source: Path, dest: Path) -> None:\r\n    """Copy a student\'s folder into ``dest``, leaving out dotfiles and ``__pycache__``.\r\n\r\n    ``.git`` and editor folders are skipped so a large repository history is\r\n    never copied once per check.\r\n    """\r\n    dest.mkdir(parents=True, exist_ok=True)\r\n    for item in Path(source).iterdir():\r\n        if item.name.startswith(".") or item.name == "__pycache__":\r\n            continue\r\n        target = dest / item.name\r\n        if item.is_dir():\r\n            shutil.copytree(\r\n                item, target, dirs_exist_ok=True,\r\n                ignore=shutil.ignore_patterns(".*", "__pycache__"),\r\n            )\r\n        else:\r\n            shutil.copy2(item, target)\r\n\r\n\r\n@contextmanager\r\ndef staged_solution(source: Path):\r\n    """Yield a private copy of the student\'s folder that compilers may write into."""\r\n    with tempfile.TemporaryDirectory(prefix="gradbot_stage_") as tmpdir:\r\n        stage = Path(tmpdir) / "solution"\r\n        copy_solution(Path(source), stage)\r\n        yield stage\r\n', "engine_bridge.py": '# SPDX-License-Identifier: GPL-3.0-only\n"""Adapter between vendored GradBot (unchanged) and the GradBot Exam hosts.\n\nGradBot expects PyYAML, a real ``subprocess`` and native compilers. Inside\nPyodide none of those exist, so this module swaps the seams without editing\nGradBot:\n\n- ``yaml``: a tiny module whose ``safe_load`` calls a YAML parser the host\n  passes in (the JS ``yaml`` package, YAML 1.1 rules like PyYAML).\n- ``gradbot.api.subprocess``: replaced by an object whose ``run`` asks the\n  host to run the student program. GradBot\'s own ``run()`` still builds the\n  RunResult, records ``timed_out_after`` and so produces the same hints.\n- compiling: Python uses GradBot\'s ``compile_solution`` (entry-point rules and\n  ``compile()`` syntax check). C/C++ are compiled by the host before the suite\n  and reported here as a GradBot ``CompileResult``.\n\nProgram runs have two modes. With a synchronous host (the Node grader) every\nrun is executed on the spot. Without one (the browser) a run that is not in\nthe job\'s cache is recorded as a miss and ``NeedRun`` is raised; the host runs\nthe missing programs and calls ``grade_round`` again, which replays the suite from\nthe start with the cache filled. Check functions are re-imported every round,\nand ``random`` is seeded per check, so each replay asks for the same runs.\n"""\n\nfrom __future__ import annotations\n\nimport hashlib\nimport json\nimport random\nimport shutil\nimport subprocess as _subprocess\nimport sys\nimport tempfile\nimport time as _time\nimport types\nfrom pathlib import Path\n\n\n# \u2500\u2500 yaml shim (must exist before gradbot.loader is imported) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\n\nclass YAMLError(Exception):\n    """Raised when suite.yaml can\'t be parsed."""\n\n\n_yaml_parse = None  # host function: text -> JSON string\n\n\ndef _safe_load(text):\n    if _yaml_parse is None:\n        raise YAMLError("no YAML parser was installed by the engine host")\n    try:\n        parsed = _yaml_parse(str(text))\n    except Exception as exc:  # a JS error arrives as JsException\n        raise YAMLError(str(exc)) from None\n    return json.loads(str(parsed))\n\n\n_yaml_module = types.ModuleType("yaml")\n_yaml_module.safe_load = _safe_load\n_yaml_module.YAMLError = YAMLError\nsys.modules["yaml"] = _yaml_module\n\n\ndef set_yaml_parser(fn) -> None:\n    global _yaml_parse\n    _yaml_parse = fn\n\n\n# GradBot imports only after the shim is in place.\nfrom gradbot import api, compiler, loader, runner  # noqa: E402\nfrom gradbot.compiler import CompileResult  # noqa: E402\nfrom gradbot.result import SuiteResult  # noqa: E402\nfrom gradbot.visibility import faculty_payload, student_payload  # noqa: E402\n\n\nclass NeedRun(BaseException):\n    """A program run the host has not done yet. BaseException so checks that\n    catch Exception don\'t swallow it; the bridge also detects misses after the\n    suite returns, in case a check catches everything."""\n\n\n_SOURCE_NAMES = {"python": "solution.py", "c": "solution.c", "cpp": "solution.cpp"}\n\n\nclass _Job:\n    def __init__(self, job_id: str):\n        self.id = job_id\n        self.cache: dict[str, dict] = {}\n        self.misses: list[dict] = []\n        self.host_run = None\n        self.language = "python"\n        self.set_name = "public"\n        self.slug = ""\n        self.index = 0\n        self.virtual_ns = 0\n\n    def run(self, cmd, input, timeout):\n        """Stand-in for subprocess.run inside gradbot.api.run."""\n        if isinstance(input, (bytes, bytearray)):\n            input = bytes(input).decode("utf-8", errors="replace")\n        stdin = "" if input is None else str(input)\n        # GradBot\'s command is [interpreter, script, *args] or [binary, *args].\n        args = [str(a) for a in (cmd[2:] if self.language == "python" else cmd[1:])]\n        limit = float(timeout) if timeout is not None else float(api.DEFAULT_TIMEOUT)\n        digest = hashlib.sha256(json.dumps([stdin, args, limit]).encode("utf-8")).hexdigest()\n        key = f"{self.set_name}\\x1f{self.slug}\\x1f{self.index}\\x1f{digest}"\n        self.index += 1\n\n        outcome = self.cache.get(key)\n        if outcome is not None:\n            # Replayed from the cache: let GradBot\'s check timer see the time\n            # the program really took.\n            self.virtual_ns += int(outcome.get("duration_ms", 0)) * 1_000_000\n        elif self.host_run is not None:\n            outcome = json.loads(str(self.host_run(json.dumps(\n                {"key": key, "stdin": stdin, "args": args, "timeout": limit}\n            ))))\n            self.cache[key] = outcome\n        else:\n            self.misses.append({"key": key, "stdin": stdin, "args": args, "timeout": limit})\n            raise NeedRun(key)\n\n        if outcome.get("timed_out"):\n            raise _subprocess.TimeoutExpired(\n                cmd, limit, output=outcome.get("stdout", ""), stderr=outcome.get("stderr", ""),\n            )\n        return _subprocess.CompletedProcess(\n            cmd, int(outcome.get("exit_code", 0)), outcome.get("stdout", ""), outcome.get("stderr", ""),\n        )\n\n\n_jobs: dict[str, _Job] = {}\n_current: _Job | None = None\n\n\nclass _SubprocessSeam:\n    """What gradbot.api sees as ``subprocess``."""\n\n    TimeoutExpired = _subprocess.TimeoutExpired\n    CompletedProcess = _subprocess.CompletedProcess\n    PIPE = _subprocess.PIPE\n\n    @staticmethod\n    def run(cmd, input=None, timeout=None, **_kwargs):\n        if _current is None:\n            raise OSError("no grading job is active")\n        return _current.run(list(cmd), input, timeout)\n\n\nclass _TimeSeam:\n    """gradbot.runner\'s clock: real time plus the time of replayed runs."""\n\n    @staticmethod\n    def perf_counter_ns():\n        extra = _current.virtual_ns if _current is not None else 0\n        return _time.perf_counter_ns() + extra\n\n    def __getattr__(self, name):\n        return getattr(_time, name)\n\n\napi.subprocess = _SubprocessSeam\nrunner.time = _TimeSeam()\n\n\n# \u2500\u2500 host entry points \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\n\ndef begin(job_id: str) -> None:\n    _jobs[job_id] = _Job(job_id)\n\n\ndef end(job_id: str) -> None:\n    _jobs.pop(job_id, None)\n\n\ndef feed(job_id: str, outcomes_json: str) -> None:\n    """Store outcomes of runs the host did: {key: {stdout, stderr, exit_code, timed_out, duration_ms}}."""\n    job = _jobs[job_id]\n    job.cache.update(json.loads(outcomes_json))\n\n\ndef inspect(suite_yaml: str) -> str:\n    """suite.yaml facts the host needs before grading (languages, time limit)."""\n    with tempfile.TemporaryDirectory(prefix="gb_suite_") as tmp:\n        Path(tmp, "suite.yaml").write_text(suite_yaml, encoding="utf-8")\n        try:\n            config = loader.load_suite_config(Path(tmp))\n        except loader.LoadError as exc:\n            return json.dumps({"error": _clean_paths(str(exc), tmp)})\n    return json.dumps({\n        "name": config.name, "topic": config.topic,\n        "languages": config.languages, "time_limit": config.time_limit,\n    })\n\n\ndef python_syntax(source: str) -> str:\n    """\'\' if the program compiles, else the error as GradBot prints it."""\n    with tempfile.TemporaryDirectory(prefix="gb_py_") as tmp:\n        Path(tmp, "solution.py").write_text(source, encoding="utf-8")\n        result = compiler.compile_solution(Path(tmp), "python")\n    return "" if result.success else (result.error_output or result.friendly_error)\n\n\ndef friendly_compile_error(raw: str, language: str) -> str:\n    return compiler._extract_friendly_error(raw, language)\n\n\ndef grade_round(job_id: str, spec_json: str, host_run=None) -> str:\n    """Run the requested check sets once. Returns {"status": "need", "runs": [...]}\n    when programs must be run first, else {"status": "done", ...outcome}."""\n    global _current\n    spec = json.loads(spec_json)\n    job = _jobs[job_id]\n    job.host_run = host_run\n    job.misses = []\n    job.virtual_ns = 0\n    job.language = spec["language"]\n    _current = job\n    try:\n        return json.dumps(_grade(job, spec))\n    finally:\n        _current = None\n        job.host_run = None\n\n\ndef _grade(job: _Job, spec: dict) -> dict:\n    which = spec.get("which", "public")\n    sets = {"public": ["public"], "hidden": ["hidden"], "both": ["public", "hidden"]}[which]\n    language = spec["language"]\n    faculty_log = list(spec.get("faculty_log") or [])\n\n    with tempfile.TemporaryDirectory(prefix="gb_job_") as tmp:\n        suite_dir = Path(tmp, "suite")\n        suite_dir.mkdir()\n        Path(suite_dir, "suite.yaml").write_text(spec["suite_yaml"], encoding="utf-8")\n        files = {"public": "checks.py", "hidden": "checks_hidden.py"}\n        Path(suite_dir, "checks.py").write_text(spec.get("checks_py") or "", encoding="utf-8")\n        if spec.get("checks_hidden_py") is not None:\n            Path(suite_dir, "checks_hidden.py").write_text(spec["checks_hidden_py"], encoding="utf-8")\n\n        loaded = []\n        try:\n            for set_name in sets:\n                config, checks = loader.load_checks(suite_dir, files[set_name])\n                loaded.append((set_name, config, checks))\n        except loader.LoadError as exc:\n            return _suite_error(_clean_paths(str(exc), tmp), faculty_log)\n\n        config = loaded[0][1]\n        stage = Path(tmp, "solution")\n        stage.mkdir()\n        source_name = _SOURCE_NAMES[language]\n        Path(stage, source_name).write_text(spec["source"], encoding="utf-8")\n\n        allowed = language in config.languages\n        if allowed or language == "python":\n            compile_result = _compile(stage, language, source_name, spec.get("compile"))\n        else:\n            # The host doesn\'t compile a language the problem refuses; GradBot\'s\n            # restrict_languages below turns this into its "This problem accepts" message.\n            compile_result = CompileResult(\n                success=True, language=language, binary_path=str(stage / "solution"),\n                source_files=[source_name],\n            )\n        compile_result = compiler.restrict_languages(compile_result, config.languages)\n\n        results: list[tuple[str, SuiteResult]] = []\n        for set_name, set_config, checks in loaded:\n            job.set_name = set_name\n            for check in checks:\n                _wrap(job, set_name, check)\n            if compile_result.success:\n                # A fresh copy per set, like grade dev compiling into a stage.\n                set_stage = Path(tmp, f"stage_{set_name}")\n                shutil.copytree(stage, set_stage)\n                cr = CompileResult(\n                    success=True, language=compile_result.language,\n                    binary_path=str(set_stage / Path(compile_result.binary_path).name),\n                    source_files=list(compile_result.source_files),\n                )\n            else:\n                set_stage, cr = stage, compile_result\n            result = runner.run_suite(\n                set_config, checks, set_stage, cr, "practice",\n                default_timeout=spec.get("time_limit"),\n            )\n            results.append((set_name, result))\n\n    if job.misses:\n        return {"status": "need", "runs": job.misses}\n\n    combined = SuiteResult(\n        problem=results[0][1].problem,\n        topic=results[0][1].topic,\n        mode=results[0][1].mode,\n        checks=[c for _, r in results for c in r.checks],\n        general_hint=results[0][1].general_hint,\n        timestamp=results[0][1].timestamp,\n    )\n    faculty = faculty_payload(combined)\n    student = student_payload(combined)\n    for set_name, result in results:\n        faculty[set_name] = faculty_payload(result)\n        student[set_name] = student_payload(result)\n    faculty["log"] = faculty_log\n\n    if not allowed:\n        verdict = "error"\n    elif not compile_result.success:\n        verdict = "compile_error"\n    elif all(c.status == "pass" for c in combined.checks):\n        verdict = "accepted"\n    elif any(c.status == "error" for c in combined.checks):\n        verdict = "error"\n    elif combined.passed_points > 0:\n        verdict = "partial"\n    else:\n        verdict = "failed"\n\n    compile_error = None\n    if not compile_result.success:\n        compile_error = compile_result.error_output or compile_result.friendly_error\n\n    return {\n        "status": "done",\n        "compiled": bool(compile_result.success),\n        "compile_error": compile_error,\n        "faculty": faculty,\n        "student": student,\n        "score": combined.passed_points,\n        "max_score": combined.total_points,\n        "verdict": verdict,\n    }\n\n\ndef _compile(stage: Path, language: str, source_name: str, host_compile: dict | None) -> CompileResult:\n    if language == "python":\n        return compiler.compile_solution(stage, "python")\n    host_compile = host_compile or {}\n    if host_compile.get("success"):\n        binary = stage / "solution"\n        binary.write_bytes(b"")  # the real binary lives in the host\n        return CompileResult(\n            success=True, language=language, binary_path=str(binary), source_files=[source_name],\n        )\n    if host_compile.get("timed_out"):\n        return CompileResult(\n            success=False, language=language,\n            error_output=host_compile.get("diagnostics", ""),\n            friendly_error="Compilation took too long \u2014 that shouldn\'t happen!",\n            source_files=[source_name],\n        )\n    raw = host_compile.get("diagnostics", "")\n    return CompileResult(\n        success=False, language=language, error_output=raw,\n        friendly_error=compiler._extract_friendly_error(raw, language),\n        source_files=[source_name],\n    )\n\n\ndef _wrap(job: _Job, set_name: str, check) -> None:\n    func = check.func\n    slug = check.slug\n\n    def wrapped():\n        job.set_name = set_name\n        job.slug = slug\n        job.index = 0\n        random.seed(f"{slug}")\n        try:\n            return func()\n        except NeedRun:\n            # Placeholder result: this round is thrown away once misses exist,\n            # and the check\'s dependents are skipped until it can really run.\n            raise api.CheckFailure("waiting for a program run") from None\n\n    wrapped.__name__ = getattr(func, "__name__", slug)\n    check.func = wrapped\n\n\ndef _suite_error(message: str, faculty_log: list[str]) -> dict:\n    def payload(extra: dict) -> dict:\n        base = {\n            "problem": "Unnamed Problem", "topic": "General", "mode": "practice",\n            "score": 0.0, "total_points": 0, "passed_points": 0,\n            "total_checks": 0, "passed_checks": 0, "general_hint": None,\n            "timestamp": SuiteResult(problem="", topic="", mode="practice").timestamp,\n            "checks": [],\n        }\n        base.update(extra)\n        return base\n\n    return {\n        "status": "done",\n        "compiled": False,\n        "compile_error": None,\n        "faculty": payload({"error": message, "log": faculty_log + [message]}),\n        "student": payload({"error": "The tests for this problem could not be loaded. Tell your teacher."}),\n        "score": 0,\n        "max_score": 0,\n        "verdict": "error",\n    }\n\n\ndef _clean_paths(message: str, tmp: str) -> str:\n    """Temp paths mean nothing to the reader of a payload."""\n    resolved = str(Path(tmp).resolve())\n    return message.replace(resolved + "/suite", "the suite").replace(tmp + "/suite", "the suite")\n' };
 
 // src/browser/checker-worker.ts
 var assets;

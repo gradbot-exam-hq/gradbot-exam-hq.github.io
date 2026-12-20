@@ -1,0 +1,31 @@
+<!doctype html>
+<!--
+  The GitHub App's first callback URL (scripts/github-app-setup.mjs). GitHub sends the
+  browser here after an install or "Link an existing installation" with
+  ?installation_id&setup_action&code&state. gh-callback.js moves that query into the
+  app's hash route (#/github/callback?...), where src/auth/boot.ts keeps only those four
+  values, stashes them for /onboarding/github/complete and clears the address bar, so
+  GitHub's code never shares a URL with Supabase Auth's ?code.
+  Nothing here loads from another origin and no referrer is sent, so the code cannot
+  leak to a third party. The CSP allows only the same-origin script and this page's
+  own style (by hash: regenerate it if the style changes).
+-->
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'sha256-kv62/HV42FyY+8cAKFpIyus+o4SUf2PQvswCv1eZxvE='; img-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="robots" content="noindex" />
+    <title>Returning to Lydian</title>
+    <style>:root{color-scheme:light dark}html,body{height:100%;margin:0}body{display:grid;place-items:center;background:#F4F7F5;color:#0A0A0A;font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}main{max-width:360px;padding:24px;text-align:center}h1{margin:0 0 6px;font-size:16px;font-weight:600;letter-spacing:-0.01em}p{margin:0;color:#4A5650}a{color:inherit;font-weight:600;text-underline-offset:3px}a:hover{color:#1A7F37}a:focus-visible{outline:3px solid #1A7F37;outline-offset:3px;border-radius:2px}noscript p{margin-top:12px}::selection{background:#E3F1E7;color:#0A0A0A}@media (prefers-color-scheme:dark){body{background:#0E1311;color:#E8EDEA}p{color:#9AA8A1}a:hover{color:#3FB950}a:focus-visible{outline-color:#3FB950}::selection{background:#15301E;color:#E8EDEA}}</style>
+    <script src="./gh-callback.js"></script>
+  </head>
+  <body>
+    <main>
+      <h1>Finishing your GitHub connection</h1>
+      <p>Taking you back to Lydian.</p>
+      <noscript><p>Turn on JavaScript, then open Lydian and choose Check again under Settings, Grading connection. <a href="./">Open Lydian</a></p></noscript>
+    </main>
+  </body>
+</html>
