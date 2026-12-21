@@ -1,4 +1,4 @@
-import{R as A,w as E,r as x,j as e,N as I,x as S,y,e as l,b as c,z as h,A as b,D as j,E as N,F as f,G as T}from"./index-86m-F-47.js";import{k as C,p as F,A as g}from"./marked.esm-BjcdK3Cr.js";const O=`# Candidate guide
+import{R as A,w as E,r as x,j as e,N as I,x as S,y,e as l,b as c,z as h,A as b,D as j,E as N,F as f,G as T}from"./index-C8PjQith.js";import{k as C,p as F,A as g}from"./marked.esm-BiTML6Ft.js";const O=`# Candidate guide
 
 How to sign in, practise, submit each answer, and look up your results afterwards.
 
